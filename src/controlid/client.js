@@ -53,6 +53,84 @@ function formatTotemRawTime(totemTimeSec) {
   return `${dia}/${mes}/${y} ${h}:${min}:${s}`;
 }
 
+/**
+ * Obtiene el timestamp epoch actual según el reloj local de Chile (misma escala que usa Control iD internamente)
+ */
+function getCurrentTotemTimeSec() {
+  const ahora = new Date();
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Santiago',
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: 'numeric',
+    second: 'numeric',
+    hour12: false
+  });
+  const parts = formatter.formatToParts(ahora);
+  const getVal = (type) => parseInt((parts.find(p => p.type === type) || {}).value || '0', 10);
+  let hour = getVal('hour');
+  if (hour === 24) hour = 0;
+  return Math.floor(Date.UTC(
+    getVal('year'),
+    getVal('month') - 1,
+    getVal('day'),
+    hour,
+    getVal('minute'),
+    getVal('second')
+  ) / 1000);
+}
+
+/**
+ * Convierte una fecha de vencimiento al epoch de cierre del día (23:59:59 en America/Santiago)
+ * en la escala horaria del tótem Control iD, aplicando 0 días de tolerancia.
+ */
+function convertVencimientoToTotemEndTime(vencimientoInput) {
+  if (!vencimientoInput) return null;
+  const d = new Date(vencimientoInput);
+  if (isNaN(d.getTime())) return null;
+
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Santiago',
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric'
+  });
+  const parts = formatter.formatToParts(d);
+  const getVal = (type) => parseInt((parts.find(p => p.type === type) || {}).value || '0', 10);
+  const year = getVal('year');
+  const month = getVal('month');
+  const day = getVal('day');
+  if (!year || !month || !day) return null;
+
+  return Math.floor(Date.UTC(year, month - 1, day, 23, 59, 59) / 1000);
+}
+
+/**
+ * Determina el end_time que debe grabarse en Control iD (sin tolerancia):
+ *  - 1: Bloqueado en el torniquete (suspendido, inactivo, sin plan activo o plan vencido)
+ *  - 0: Libre acceso 24/7 exclusivamente para Staff activo
+ *  - >1: Timestamp exacto de fin del último día vigente (23:59:59 hora de Chile)
+ */
+function calcularEndTimeSocio(socio) {
+  if (!socio) return 1;
+  if (socio.bloqueado === true || socio.estado === 'INACTIVO' || socio.estado === 'SUSPENDIDO') {
+    return 1;
+  }
+  if (socio.esStaff === true) {
+    return 0;
+  }
+  if (!socio.vencimiento) {
+    return 1; // Sin plan activo -> bloqueado (0 tolerancia)
+  }
+  const totemEnd = convertVencimientoToTotemEndTime(socio.vencimiento);
+  if (!totemEnd || totemEnd < getCurrentTotemTimeSec()) {
+    return 1; // Plan ya vencido -> bloqueado (0 tolerancia)
+  }
+  return totemEnd;
+}
+
 class ControlIDClient extends EventEmitter {
   constructor(config = {}) {
     super();
@@ -258,12 +336,12 @@ class ControlIDClient extends EventEmitter {
 
           // Procesar en orden cronológico (más antiguo a más nuevo)
           nuevos.reverse().forEach(log => {
-            // event 7 = Identificado/Autorizado, event 3 = Desconocido
+            // event 7 = Identificado/Autorizado, event 6 = Acceso Denegado, event 3 = Desconocido
             const userId = String(log.user_id || log.card_value || '0');
             const timestamp = log.time ? convertTotemTimeToISO(log.time) : new Date().toISOString();
             const horaTotem = formatTotemRawTime(log.time);
             console.log(`[Control iD] 🔔 Evento detectado: ID #${log.id} — Usuario ZK: ${userId} (evento: ${log.event}) — Hora Tótem: ${horaTotem}`);
-            this.emit('verify', userId, timestamp, horaTotem);
+            this.emit('verify', userId, timestamp, horaTotem, log.event);
           });
         }
       }
@@ -403,17 +481,13 @@ class ControlIDClient extends EventEmitter {
       const nombreCompleto = `${socio.nombre || ''} ${socio.apellido || ''}`.trim() || 'Socio';
       const registration = socio.rut || '';
 
-      const ahoraSeg = Math.floor(Date.now() / 1000);
       // CRÍTICO: begin_time debe ser siempre 0. Un timestamp de Date.now() en UTC (+3h vs hora de Chile)
       // hace que el tótem compare su reloj local con una hora futura y rechace al socio con "Acesso Negado".
-      let beginTime = 0;
-      let endTime = socio.vencimiento
-        ? Math.floor(new Date(socio.vencimiento).getTime() / 1000)
-        : 0;
-
-      if (socio.estado === 'INACTIVO' || socio.estado === 'SUSPENDIDO') {
-        endTime = 1; // bloqueado/vencido en el hardware
-      }
+      const beginTime = 0;
+      const endTime = calcularEndTimeSocio(socio);
+      const etiquetaVigencia = endTime === 1
+        ? 'BLOQUEADO (end_time=1)'
+        : (endTime === 0 ? 'LIBRE STAFF (end_time=0)' : `VIGENTE hasta ${formatTotemRawTime(endTime)}`);
 
       // Buscar si el usuario ya existe por ID de tótem (zkId) o registration (RUT)
       let userIdEnTotem = socio.zkId ? parseInt(socio.zkId) : null;
@@ -452,7 +526,7 @@ class ControlIDClient extends EventEmitter {
 
       if (userIdEnTotem) {
         // Actualizar usuario en el tótem
-        console.log(`[Control iD] 🔄 Actualizando socio existente en tótem #${userIdEnTotem} (${nombreCompleto})...`);
+        console.log(`[Control iD] 🔄 Actualizando socio en tótem #${userIdEnTotem} (${nombreCompleto}) -> ${etiquetaVigencia}...`);
         await this._request(`/modify_objects.fcgi?session=${this.session}`, 'POST', {
           object: 'users',
           values: {
@@ -463,11 +537,11 @@ class ControlIDClient extends EventEmitter {
           },
           where: { users: { id: userIdEnTotem } }
         });
-        console.log(`[Control iD] ✅ Socio #${userIdEnTotem} actualizado en el tótem.`);
-        return { id: userIdEnTotem, updated: true };
+        console.log(`[Control iD] ✅ Socio #${userIdEnTotem} actualizado (${etiquetaVigencia}).`);
+        return { id: userIdEnTotem, updated: true, endTime };
       } else {
         // Crear nuevo usuario en el tótem
-        console.log(`[Control iD] ➕ Creando nuevo socio en el tótem: ${nombreCompleto} (RUT: ${registration})...`);
+        console.log(`[Control iD] ➕ Creando nuevo socio en el tótem: ${nombreCompleto} (RUT: ${registration}) -> ${etiquetaVigencia}...`);
         const crearRes = await this._request(`/create_objects.fcgi?session=${this.session}`, 'POST', {
           object: 'users',
           values: [
@@ -482,18 +556,101 @@ class ControlIDClient extends EventEmitter {
 
         const newId = crearRes.data?.ids?.[0];
         if (newId) {
-          // Asignar al grupo 1 para que tenga permiso de desbloqueo
+          // Asignar al grupo 1 para que tenga horario 24/7 sujeto a end_time
           await this._request(`/create_objects.fcgi?session=${this.session}`, 'POST', {
             object: 'user_groups',
             values: [{ user_id: newId, group_id: 1 }]
           });
-          console.log(`[Control iD] ✅ Socio #${newId} creado y habilitado en el molinete exitosamente.`);
-          return { id: newId, created: true };
+          console.log(`[Control iD] ✅ Socio #${newId} creado en el molinete (${etiquetaVigencia}).`);
+          return { id: newId, created: true, endTime };
         }
       }
     } catch (e) {
       console.error(`[Control iD] ❌ Error creando/actualizando socio en tótem:`, e.message);
       return false;
+    }
+  }
+
+  // ─── Bloquear inmediatamente a un usuario por su ID en el tótem (end_time = 1) ───
+  async bloquearUsuarioPorId(userId) {
+    const idNum = parseInt(userId, 10);
+    if (!idNum || isNaN(idNum)) return false;
+    try {
+      if (!this.session) await this.login();
+      await this._request(`/modify_objects.fcgi?session=${this.session}`, 'POST', {
+        object: 'users',
+        values: { begin_time: 0, end_time: 1 },
+        where: { users: { id: idNum } }
+      });
+      console.log(`[Control iD] 🔒 Bloqueo inmediato (end_time=1) aplicado en tótem a usuario #${idNum}.`);
+      return true;
+    } catch (e) {
+      console.warn(`[Control iD] Aviso bloqueando usuario #${idNum}:`, e.message);
+      return false;
+    }
+  }
+
+  // ─── Sincronización Masiva Eficiente de Vigencias y Bloqueos (Diff en 1 consulta) ───
+  async sincronizarVigenciasMasivas(socios = []) {
+    try {
+      if (!this.session) await this.login();
+      const res = await this._request(`/load_objects.fcgi?session=${this.session}`, 'POST', {
+        object: 'users'
+      });
+      const users = (res.data && res.data.users) ? res.data.users : [];
+      if (users.length === 0) {
+        return { revisados: 0, actualizados: 0, bloqueados: 0, habilitados: 0 };
+      }
+
+      const byId = new Map();
+      const byReg = new Map();
+      const normRut = (r) => String(r || '').replace(/[.\-\s]/g, '').toUpperCase();
+
+      for (const u of users) {
+        byId.set(Number(u.id), u);
+        if (u.registration) {
+          byReg.set(normRut(u.registration), u);
+        }
+      }
+
+      let revisados = 0;
+      let actualizados = 0;
+      let bloqueados = 0;
+      let habilitados = 0;
+
+      for (const socio of socios) {
+        const target = (socio.zkId && byId.get(Number(socio.zkId)))
+          || (socio.rut && !String(socio.rut).startsWith('TOTEM-') && byReg.get(normRut(socio.rut)));
+        if (!target) continue;
+
+        revisados++;
+        const desiredBegin = 0;
+        const desiredEnd = calcularEndTimeSocio(socio);
+
+        if (desiredEnd === 1) bloqueados++;
+        else habilitados++;
+
+        const currentBegin = Number(target.begin_time || 0);
+        const currentEnd = Number(target.end_time || 0);
+
+        if (currentBegin !== desiredBegin || currentEnd !== desiredEnd) {
+          await this._request(`/modify_objects.fcgi?session=${this.session}`, 'POST', {
+            object: 'users',
+            values: {
+              begin_time: desiredBegin,
+              end_time: desiredEnd
+            },
+            where: { users: { id: target.id } }
+          }).catch(() => null);
+          actualizados++;
+        }
+      }
+
+      console.log(`[Control iD] 🛡️ Vigencias reconciliadas en tótem: ${revisados} revisados, ${actualizados} modificados (${habilitados} con acceso activo, ${bloqueados} bloqueados sin plan/vencidos).`);
+      return { revisados, actualizados, bloqueados, habilitados };
+    } catch (e) {
+      console.error(`[Control iD] ⚠️ Error en sincronizarVigenciasMasivas:`, e.message);
+      return { revisados: 0, actualizados: 0, bloqueados: 0, habilitados: 0, error: e.message };
     }
   }
 
@@ -728,36 +885,20 @@ class ControlIDClient extends EventEmitter {
         }
       } catch (_) {}
 
-      // C) Limpiar restricciones de fecha expirada (end_time) y fecha de inicio futura (begin_time) en los usuarios del tótem
-      const ahoraSeg = Math.floor(Date.now() / 1000);
+      // C) Limpiar únicamente fechas de inicio futuras (begin_time > 0) sin tocar jamás end_time (vigencia/bloqueo de planes)
       let corregidos = 0;
       for (const u of users) {
-        let needsUpdate = false;
-        const updateVals = {};
-
-        // Resetear begin_time a 0 si estaba en el futuro o mayor a 0
         if (u.begin_time && u.begin_time > 0) {
-          updateVals.begin_time = 0;
-          needsUpdate = true;
-        }
-
-        // Limpiar end_time si ya expiró en el pasado
-        if (u.end_time && u.end_time > 0 && u.end_time < ahoraSeg) {
-          updateVals.end_time = 0;
-          needsUpdate = true;
-        }
-
-        if (needsUpdate) {
           corregidos++;
           await this._request(`/modify_objects.fcgi?session=${this.session}`, 'POST', {
             object: 'users',
-            values: updateVals,
+            values: { begin_time: 0 },
             where: { users: { id: u.id } }
           }).catch(() => null);
         }
       }
       if (corregidos > 0) {
-        console.log(`[Control iD] 🔓 ${corregidos} usuarios con fechas bloqueantes corregidos a begin_time: 0.`);
+        console.log(`[Control iD] 🔓 ${corregidos} usuarios con begin_time bloqueante corregidos a begin_time: 0 (manteniendo end_time intacto).`);
       }
 
       console.log(`[Control iD] ✅ Horario 00:00 a 23:59 (24/7) garantizado para los ${users.length} usuarios del tótem.`);

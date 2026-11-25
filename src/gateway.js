@@ -58,6 +58,11 @@ class GatewayClient extends EventEmitter {
       console.log(`[Gateway] ⚙️ Evento 'configurarTotem' recibido desde el backend:`, data);
       this.emit('configurarTotem', data, ack);
     });
+
+    this.socket.on('syncTotemVigencias', (data, ack) => {
+      console.log(`[Gateway] 🛡️ Evento 'syncTotemVigencias' recibido (${(data && data.socios && data.socios.length) || 0} socios)`);
+      this.emit('syncTotemVigencias', data, ack);
+    });
   }
 
   /**

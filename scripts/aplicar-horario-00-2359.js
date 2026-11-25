@@ -37,7 +37,7 @@ async function ejecutar() {
     if (ok) {
       console.log('\n====================================================');
       console.log('🎉 ¡ÉXITO! Horario 00:00 a 23:59 y reloj de Chile sincronizados.');
-      console.log('Todos los usuarios del tótem tienen ahora acceso 24/7.');
+      console.log('Los socios con plan vigente tienen acceso 24/7 (bloqueos por vencimiento intactos).');
       console.log('====================================================\n');
       process.exit(0);
     } else {

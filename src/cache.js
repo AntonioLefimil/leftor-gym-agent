@@ -42,7 +42,9 @@ class CacheManager {
       id: socio.id,
       rut: socio.rut,
       nombre: socio.nombre,
-      estado: socio.estado,
+      estado: socio.estadoOriginal || socio.estado,
+      esStaff: Boolean(socio.esStaff),
+      bloqueado: Boolean(socio.bloqueado),
       vencimiento: socio.vencimiento ? new Date(socio.vencimiento).toISOString() : null,
       actualizadoEn: new Date().toISOString()
     };
@@ -50,19 +52,45 @@ class CacheManager {
     console.log(`[Cache] Socio ${socio.nombre} (${socio.zkId}) actualizado en caché local.`);
   }
 
+  actualizarSociosMasivo(socios = []) {
+    if (!Array.isArray(socios) || socios.length === 0) return;
+    const ahoraIso = new Date().toISOString();
+    let count = 0;
+    for (const socio of socios) {
+      if (!socio || !socio.zkId) continue;
+      this.data.socios[socio.zkId] = {
+        id: socio.id,
+        rut: socio.rut,
+        nombre: socio.nombre,
+        estado: socio.estadoOriginal || socio.estado,
+        esStaff: Boolean(socio.esStaff),
+        bloqueado: Boolean(socio.bloqueado),
+        vencimiento: socio.vencimiento ? new Date(socio.vencimiento).toISOString() : null,
+        actualizadoEn: ahoraIso
+      };
+      count++;
+    }
+    this.guardar();
+    console.log(`[Cache] ${count} socios sincronizados en caché local offline.`);
+  }
+
   validarAccesoOffline(zkId) {
     const socio = this.data.socios[zkId];
     if (!socio) {
       return { permitido: false, razon: 'DENEGADO_NO_ENCONTRADO' };
     }
-    if (socio.estado !== 'ACTIVO') {
+    if (socio.estado === 'SUSPENDIDO' || socio.estado === 'INACTIVO') {
       return { permitido: false, socio, razon: 'DENEGADO_SUSPENDIDO' };
     }
-    if (socio.vencimiento) {
-      const venc = new Date(socio.vencimiento);
-      if (venc < new Date()) {
-        return { permitido: false, socio, razon: 'DENEGADO_VENCIDA' };
-      }
+    if (socio.esStaff) {
+      return { permitido: true, socio, razon: 'PERMITIDO_STAFF' };
+    }
+    if (socio.bloqueado || !socio.vencimiento) {
+      return { permitido: false, socio, razon: 'DENEGADO_VENCIDA' };
+    }
+    const venc = new Date(socio.vencimiento);
+    if (isNaN(venc.getTime()) || venc < new Date()) {
+      return { permitido: false, socio, razon: 'DENEGADO_VENCIDA' };
     }
     return { permitido: true, socio };
   }

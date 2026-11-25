@@ -224,8 +224,25 @@ gateway.on('configurarTotem', async (data, ack) => {
   }
 });
 
+gateway.on('syncTotemVigencias', async (data, ack) => {
+  if (typeof ack === 'function') {
+    ack({ ok: true, accepted: true });
+  }
+  const lista = (data && Array.isArray(data.socios)) ? data.socios : [];
+  try {
+    if (typeof cache.actualizarSociosMasivo === 'function') {
+      cache.actualizarSociosMasivo(lista);
+    }
+    if (typeof hardwareClient.sincronizarVigenciasMasivas === 'function') {
+      await hardwareClient.sincronizarVigenciasMasivas(lista);
+    }
+  } catch (err) {
+    console.error('[Main] ❌ Error sincronizando vigencias en tótem:', err.message);
+  }
+});
+
 // ─── Eventos del Molinete (Hardware Local) ────────────────────
-hardwareClient.on('verify', async (userId, timestamp, horaTotem) => {
+hardwareClient.on('verify', async (userId, timestamp, horaTotem, totemEvent) => {
   console.log(`\n----------------------------------------------------`);
   console.log(`🔍 [Lector Molinete] Verificación detectada para: ${userId} — Hora Tótem: ${horaTotem || 'N/A'}`);
 
@@ -280,6 +297,10 @@ hardwareClient.on('verify', async (userId, timestamp, horaTotem) => {
   } else {
     console.log(`[Main] ❌ ACCESO DENEGADO — ${nombreDisplay}`);
     hardwareClient.denegarAcceso();
+    // Auto-corrección inmediata: si el tótem tenía permiso residual y el sistema rechazó al usuario, bloquearlo en el hardware (end_time = 1)
+    if (userId && userId !== '0' && typeof hardwareClient.bloquearUsuarioPorId === 'function') {
+      hardwareClient.bloquearUsuarioPorId(userId).catch(() => null);
+    }
   }
   console.log(`----------------------------------------------------\n`);
 });

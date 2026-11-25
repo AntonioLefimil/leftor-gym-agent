@@ -139,6 +139,66 @@ var require_client2 = __commonJS({
       const s = String(d.getUTCSeconds()).padStart(2, "0");
       return `${dia}/${mes}/${y} ${h}:${min}:${s}`;
     }
+    function getCurrentTotemTimeSec() {
+      const ahora = /* @__PURE__ */ new Date();
+      const formatter = new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Santiago",
+        year: "numeric",
+        month: "numeric",
+        day: "numeric",
+        hour: "numeric",
+        minute: "numeric",
+        second: "numeric",
+        hour12: false
+      });
+      const parts = formatter.formatToParts(ahora);
+      const getVal = (type) => parseInt((parts.find((p) => p.type === type) || {}).value || "0", 10);
+      let hour = getVal("hour");
+      if (hour === 24) hour = 0;
+      return Math.floor(Date.UTC(
+        getVal("year"),
+        getVal("month") - 1,
+        getVal("day"),
+        hour,
+        getVal("minute"),
+        getVal("second")
+      ) / 1e3);
+    }
+    function convertVencimientoToTotemEndTime(vencimientoInput) {
+      if (!vencimientoInput) return null;
+      const d = new Date(vencimientoInput);
+      if (isNaN(d.getTime())) return null;
+      const formatter = new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Santiago",
+        year: "numeric",
+        month: "numeric",
+        day: "numeric"
+      });
+      const parts = formatter.formatToParts(d);
+      const getVal = (type) => parseInt((parts.find((p) => p.type === type) || {}).value || "0", 10);
+      const year = getVal("year");
+      const month = getVal("month");
+      const day = getVal("day");
+      if (!year || !month || !day) return null;
+      return Math.floor(Date.UTC(year, month - 1, day, 23, 59, 59) / 1e3);
+    }
+    function calcularEndTimeSocio(socio) {
+      if (!socio) return 1;
+      if (socio.bloqueado === true || socio.estado === "INACTIVO" || socio.estado === "SUSPENDIDO") {
+        return 1;
+      }
+      if (socio.esStaff === true) {
+        return 0;
+      }
+      if (!socio.vencimiento) {
+        return 1;
+      }
+      const totemEnd = convertVencimientoToTotemEndTime(socio.vencimiento);
+      if (!totemEnd || totemEnd < getCurrentTotemTimeSec()) {
+        return 1;
+      }
+      return totemEnd;
+    }
     var ControlIDClient2 = class extends EventEmitter {
       constructor(config2 = {}) {
         super();
@@ -315,7 +375,7 @@ var require_client2 = __commonJS({
                 const timestamp = log.time ? convertTotemTimeToISO(log.time) : (/* @__PURE__ */ new Date()).toISOString();
                 const horaTotem = formatTotemRawTime(log.time);
                 console.log(`[Control iD] \u{1F514} Evento detectado: ID #${log.id} \u2014 Usuario ZK: ${userId} (evento: ${log.event}) \u2014 Hora T\xF3tem: ${horaTotem}`);
-                this.emit("verify", userId, timestamp, horaTotem);
+                this.emit("verify", userId, timestamp, horaTotem, log.event);
               });
             }
           }
@@ -438,12 +498,9 @@ var require_client2 = __commonJS({
           if (!this.session) await this.login();
           const nombreCompleto = `${socio.nombre || ""} ${socio.apellido || ""}`.trim() || "Socio";
           const registration = socio.rut || "";
-          const ahoraSeg = Math.floor(Date.now() / 1e3);
-          let beginTime = 0;
-          let endTime = socio.vencimiento ? Math.floor(new Date(socio.vencimiento).getTime() / 1e3) : 0;
-          if (socio.estado === "INACTIVO" || socio.estado === "SUSPENDIDO") {
-            endTime = 1;
-          }
+          const beginTime = 0;
+          const endTime = calcularEndTimeSocio(socio);
+          const etiquetaVigencia = endTime === 1 ? "BLOQUEADO (end_time=1)" : endTime === 0 ? "LIBRE STAFF (end_time=0)" : `VIGENTE hasta ${formatTotemRawTime(endTime)}`;
           let userIdEnTotem = socio.zkId ? parseInt(socio.zkId) : null;
           if (!userIdEnTotem && registration) {
             const busqueda = await this._request(`/load_objects.fcgi?session=${this.session}`, "POST", {
@@ -475,7 +532,7 @@ var require_client2 = __commonJS({
             }
           }
           if (userIdEnTotem) {
-            console.log(`[Control iD] \u{1F504} Actualizando socio existente en t\xF3tem #${userIdEnTotem} (${nombreCompleto})...`);
+            console.log(`[Control iD] \u{1F504} Actualizando socio en t\xF3tem #${userIdEnTotem} (${nombreCompleto}) -> ${etiquetaVigencia}...`);
             await this._request(`/modify_objects.fcgi?session=${this.session}`, "POST", {
               object: "users",
               values: {
@@ -486,10 +543,10 @@ var require_client2 = __commonJS({
               },
               where: { users: { id: userIdEnTotem } }
             });
-            console.log(`[Control iD] \u2705 Socio #${userIdEnTotem} actualizado en el t\xF3tem.`);
-            return { id: userIdEnTotem, updated: true };
+            console.log(`[Control iD] \u2705 Socio #${userIdEnTotem} actualizado (${etiquetaVigencia}).`);
+            return { id: userIdEnTotem, updated: true, endTime };
           } else {
-            console.log(`[Control iD] \u2795 Creando nuevo socio en el t\xF3tem: ${nombreCompleto} (RUT: ${registration})...`);
+            console.log(`[Control iD] \u2795 Creando nuevo socio en el t\xF3tem: ${nombreCompleto} (RUT: ${registration}) -> ${etiquetaVigencia}...`);
             const crearRes = await this._request(`/create_objects.fcgi?session=${this.session}`, "POST", {
               object: "users",
               values: [
@@ -507,13 +564,84 @@ var require_client2 = __commonJS({
                 object: "user_groups",
                 values: [{ user_id: newId, group_id: 1 }]
               });
-              console.log(`[Control iD] \u2705 Socio #${newId} creado y habilitado en el molinete exitosamente.`);
-              return { id: newId, created: true };
+              console.log(`[Control iD] \u2705 Socio #${newId} creado en el molinete (${etiquetaVigencia}).`);
+              return { id: newId, created: true, endTime };
             }
           }
         } catch (e) {
           console.error(`[Control iD] \u274C Error creando/actualizando socio en t\xF3tem:`, e.message);
           return false;
+        }
+      }
+      // ─── Bloquear inmediatamente a un usuario por su ID en el tótem (end_time = 1) ───
+      async bloquearUsuarioPorId(userId) {
+        const idNum = parseInt(userId, 10);
+        if (!idNum || isNaN(idNum)) return false;
+        try {
+          if (!this.session) await this.login();
+          await this._request(`/modify_objects.fcgi?session=${this.session}`, "POST", {
+            object: "users",
+            values: { begin_time: 0, end_time: 1 },
+            where: { users: { id: idNum } }
+          });
+          console.log(`[Control iD] \u{1F512} Bloqueo inmediato (end_time=1) aplicado en t\xF3tem a usuario #${idNum}.`);
+          return true;
+        } catch (e) {
+          console.warn(`[Control iD] Aviso bloqueando usuario #${idNum}:`, e.message);
+          return false;
+        }
+      }
+      // ─── Sincronización Masiva Eficiente de Vigencias y Bloqueos (Diff en 1 consulta) ───
+      async sincronizarVigenciasMasivas(socios = []) {
+        try {
+          if (!this.session) await this.login();
+          const res = await this._request(`/load_objects.fcgi?session=${this.session}`, "POST", {
+            object: "users"
+          });
+          const users = res.data && res.data.users ? res.data.users : [];
+          if (users.length === 0) {
+            return { revisados: 0, actualizados: 0, bloqueados: 0, habilitados: 0 };
+          }
+          const byId = /* @__PURE__ */ new Map();
+          const byReg = /* @__PURE__ */ new Map();
+          const normRut = (r) => String(r || "").replace(/[.\-\s]/g, "").toUpperCase();
+          for (const u of users) {
+            byId.set(Number(u.id), u);
+            if (u.registration) {
+              byReg.set(normRut(u.registration), u);
+            }
+          }
+          let revisados = 0;
+          let actualizados = 0;
+          let bloqueados = 0;
+          let habilitados = 0;
+          for (const socio of socios) {
+            const target = socio.zkId && byId.get(Number(socio.zkId)) || socio.rut && !String(socio.rut).startsWith("TOTEM-") && byReg.get(normRut(socio.rut));
+            if (!target) continue;
+            revisados++;
+            const desiredBegin = 0;
+            const desiredEnd = calcularEndTimeSocio(socio);
+            if (desiredEnd === 1) bloqueados++;
+            else habilitados++;
+            const currentBegin = Number(target.begin_time || 0);
+            const currentEnd = Number(target.end_time || 0);
+            if (currentBegin !== desiredBegin || currentEnd !== desiredEnd) {
+              await this._request(`/modify_objects.fcgi?session=${this.session}`, "POST", {
+                object: "users",
+                values: {
+                  begin_time: desiredBegin,
+                  end_time: desiredEnd
+                },
+                where: { users: { id: target.id } }
+              }).catch(() => null);
+              actualizados++;
+            }
+          }
+          console.log(`[Control iD] \u{1F6E1}\uFE0F Vigencias reconciliadas en t\xF3tem: ${revisados} revisados, ${actualizados} modificados (${habilitados} con acceso activo, ${bloqueados} bloqueados sin plan/vencidos).`);
+          return { revisados, actualizados, bloqueados, habilitados };
+        } catch (e) {
+          console.error(`[Control iD] \u26A0\uFE0F Error en sincronizarVigenciasMasivas:`, e.message);
+          return { revisados: 0, actualizados: 0, bloqueados: 0, habilitados: 0, error: e.message };
         }
       }
       // ─── Subir Foto Facial al Tótem ─────────────────────────────
@@ -732,30 +860,19 @@ var require_client2 = __commonJS({
             }
           } catch (_) {
           }
-          const ahoraSeg = Math.floor(Date.now() / 1e3);
           let corregidos = 0;
           for (const u of users) {
-            let needsUpdate = false;
-            const updateVals = {};
             if (u.begin_time && u.begin_time > 0) {
-              updateVals.begin_time = 0;
-              needsUpdate = true;
-            }
-            if (u.end_time && u.end_time > 0 && u.end_time < ahoraSeg) {
-              updateVals.end_time = 0;
-              needsUpdate = true;
-            }
-            if (needsUpdate) {
               corregidos++;
               await this._request(`/modify_objects.fcgi?session=${this.session}`, "POST", {
                 object: "users",
-                values: updateVals,
+                values: { begin_time: 0 },
                 where: { users: { id: u.id } }
               }).catch(() => null);
             }
           }
           if (corregidos > 0) {
-            console.log(`[Control iD] \u{1F513} ${corregidos} usuarios con fechas bloqueantes corregidos a begin_time: 0.`);
+            console.log(`[Control iD] \u{1F513} ${corregidos} usuarios con begin_time bloqueante corregidos a begin_time: 0 (manteniendo end_time intacto).`);
           }
           console.log(`[Control iD] \u2705 Horario 00:00 a 23:59 (24/7) garantizado para los ${users.length} usuarios del t\xF3tem.`);
           return true;
@@ -9732,6 +9849,10 @@ var require_gateway = __commonJS({
           console.log(`[Gateway] \u2699\uFE0F Evento 'configurarTotem' recibido desde el backend:`, data);
           this.emit("configurarTotem", data, ack);
         });
+        this.socket.on("syncTotemVigencias", (data, ack) => {
+          console.log(`[Gateway] \u{1F6E1}\uFE0F Evento 'syncTotemVigencias' recibido (${data && data.socios && data.socios.length || 0} socios)`);
+          this.emit("syncTotemVigencias", data, ack);
+        });
       }
       /**
        * Consulta al servidor si el socio tiene acceso permitido
@@ -9868,26 +9989,53 @@ var require_cache = __commonJS({
           id: socio.id,
           rut: socio.rut,
           nombre: socio.nombre,
-          estado: socio.estado,
+          estado: socio.estadoOriginal || socio.estado,
+          esStaff: Boolean(socio.esStaff),
+          bloqueado: Boolean(socio.bloqueado),
           vencimiento: socio.vencimiento ? new Date(socio.vencimiento).toISOString() : null,
           actualizadoEn: (/* @__PURE__ */ new Date()).toISOString()
         };
         this.guardar();
         console.log(`[Cache] Socio ${socio.nombre} (${socio.zkId}) actualizado en cach\xE9 local.`);
       }
+      actualizarSociosMasivo(socios = []) {
+        if (!Array.isArray(socios) || socios.length === 0) return;
+        const ahoraIso = (/* @__PURE__ */ new Date()).toISOString();
+        let count = 0;
+        for (const socio of socios) {
+          if (!socio || !socio.zkId) continue;
+          this.data.socios[socio.zkId] = {
+            id: socio.id,
+            rut: socio.rut,
+            nombre: socio.nombre,
+            estado: socio.estadoOriginal || socio.estado,
+            esStaff: Boolean(socio.esStaff),
+            bloqueado: Boolean(socio.bloqueado),
+            vencimiento: socio.vencimiento ? new Date(socio.vencimiento).toISOString() : null,
+            actualizadoEn: ahoraIso
+          };
+          count++;
+        }
+        this.guardar();
+        console.log(`[Cache] ${count} socios sincronizados en cach\xE9 local offline.`);
+      }
       validarAccesoOffline(zkId) {
         const socio = this.data.socios[zkId];
         if (!socio) {
           return { permitido: false, razon: "DENEGADO_NO_ENCONTRADO" };
         }
-        if (socio.estado !== "ACTIVO") {
+        if (socio.estado === "SUSPENDIDO" || socio.estado === "INACTIVO") {
           return { permitido: false, socio, razon: "DENEGADO_SUSPENDIDO" };
         }
-        if (socio.vencimiento) {
-          const venc = new Date(socio.vencimiento);
-          if (venc < /* @__PURE__ */ new Date()) {
-            return { permitido: false, socio, razon: "DENEGADO_VENCIDA" };
-          }
+        if (socio.esStaff) {
+          return { permitido: true, socio, razon: "PERMITIDO_STAFF" };
+        }
+        if (socio.bloqueado || !socio.vencimiento) {
+          return { permitido: false, socio, razon: "DENEGADO_VENCIDA" };
+        }
+        const venc = new Date(socio.vencimiento);
+        if (isNaN(venc.getTime()) || venc < /* @__PURE__ */ new Date()) {
+          return { permitido: false, socio, razon: "DENEGADO_VENCIDA" };
         }
         return { permitido: true, socio };
       }
@@ -10110,7 +10258,23 @@ gateway.on("configurarTotem", async (data, ack) => {
     }
   }
 });
-hardwareClient.on("verify", async (userId, timestamp, horaTotem) => {
+gateway.on("syncTotemVigencias", async (data, ack) => {
+  if (typeof ack === "function") {
+    ack({ ok: true, accepted: true });
+  }
+  const lista = data && Array.isArray(data.socios) ? data.socios : [];
+  try {
+    if (typeof cache.actualizarSociosMasivo === "function") {
+      cache.actualizarSociosMasivo(lista);
+    }
+    if (typeof hardwareClient.sincronizarVigenciasMasivas === "function") {
+      await hardwareClient.sincronizarVigenciasMasivas(lista);
+    }
+  } catch (err) {
+    console.error("[Main] \u274C Error sincronizando vigencias en t\xF3tem:", err.message);
+  }
+});
+hardwareClient.on("verify", async (userId, timestamp, horaTotem, totemEvent) => {
   console.log(`
 ----------------------------------------------------`);
   console.log(`\u{1F50D} [Lector Molinete] Verificaci\xF3n detectada para: ${userId} \u2014 Hora T\xF3tem: ${horaTotem || "N/A"}`);
@@ -10155,6 +10319,9 @@ hardwareClient.on("verify", async (userId, timestamp, horaTotem) => {
   } else {
     console.log(`[Main] \u274C ACCESO DENEGADO \u2014 ${nombreDisplay}`);
     hardwareClient.denegarAcceso();
+    if (userId && userId !== "0" && typeof hardwareClient.bloquearUsuarioPorId === "function") {
+      hardwareClient.bloquearUsuarioPorId(userId).catch(() => null);
+    }
   }
   console.log(`----------------------------------------------------
 `);
