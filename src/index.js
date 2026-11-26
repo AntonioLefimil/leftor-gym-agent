@@ -190,7 +190,7 @@ gateway.on('socioUpdated', async (socio) => {
       if (socio.id) {
         cache.actualizarSocio({ ...socio, zkId: socio.zkId || zkAsignado });
       }
-      if (socio.id && !socio.zkId && !res.skipped) {
+      if (socio.id && (!socio.zkId || String(socio.zkId) !== zkAsignado) && !res.skipped) {
         gateway.sincronizarZkId(socio.id, zkAsignado);
       }
     }

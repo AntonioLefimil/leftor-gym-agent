@@ -9885,7 +9885,7 @@ var require_gateway = __commonJS({
         const fullUrl = `${this.serverUrl}${this.namespace}`;
         console.log(`[Gateway] Conectando WebSocket a ${fullUrl}...`);
         this.socket = io(fullUrl, {
-          auth: { apiKey: this.apiKey },
+          auth: { apiKey: this.apiKey, version: "2026.11.26-v2" },
           reconnection: true,
           reconnectionDelay: 3e3,
           transports: ["websocket", "polling"]
@@ -10325,7 +10325,7 @@ gateway.on("socioUpdated", async (socio) => {
       if (socio.id) {
         cache.actualizarSocio({ ...socio, zkId: socio.zkId || zkAsignado });
       }
-      if (socio.id && !socio.zkId && !res.skipped) {
+      if (socio.id && (!socio.zkId || String(socio.zkId) !== zkAsignado) && !res.skipped) {
         gateway.sincronizarZkId(socio.id, zkAsignado);
       }
     }

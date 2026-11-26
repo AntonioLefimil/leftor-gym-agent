@@ -17,7 +17,7 @@ class GatewayClient extends EventEmitter {
     console.log(`[Gateway] Conectando WebSocket a ${fullUrl}...`);
 
     this.socket = io(fullUrl, {
-      auth: { apiKey: this.apiKey },
+      auth: { apiKey: this.apiKey, version: '2026.11.26-v2' },
       reconnection: true,
       reconnectionDelay: 3000,
       transports: ['websocket', 'polling']
