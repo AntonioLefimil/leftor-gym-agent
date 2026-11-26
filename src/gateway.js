@@ -9,6 +9,7 @@ class GatewayClient extends EventEmitter {
     this.apiKey = config.apiKey || 'dev_agent_api_key_local';
     this.socket = null;
     this.isConnected = false;
+    this.pendingZkMappings = new Map();
   }
 
   conectar() {
@@ -25,6 +26,7 @@ class GatewayClient extends EventEmitter {
     this.socket.on('connect', () => {
       this.isConnected = true;
       console.log(`[Gateway] ✅ Conectado con éxito al backend central en la nube`);
+      this._flushPendingZkMappings();
       this.emit('connected');
     });
 
@@ -156,11 +158,40 @@ class GatewayClient extends EventEmitter {
   }
 
   /**
-   * Notifica a la nube el ID de tótem (zkId) asignado a un socio
+   * Notifica a la nube el ID de tótem (zkId) asignado a un socio (con ACK y reintento ante microcortes)
    */
   sincronizarZkId(socioId, zkId) {
+    if (!socioId || !zkId) return;
+    this.pendingZkMappings.set(socioId, String(zkId));
+    this._emitZkMapping(socioId, String(zkId), 0);
+  }
+
+  _emitZkMapping(socioId, zkId, attempt = 0) {
+    if (!this.pendingZkMappings.has(socioId)) return;
     if (!this.isConnected || !this.socket) return;
-    this.socket.emit('updateSocioZkId', { socioId, zkId });
+
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled && attempt < 3) {
+        this._emitZkMapping(socioId, zkId, attempt + 1);
+      }
+    }, 4000);
+
+    this.socket.emit('updateSocioZkId', { socioId, zkId }, (ack) => {
+      settled = true;
+      clearTimeout(timer);
+      if (ack && (ack.ok || ack.reason === 'socio_not_found' || ack.reason === 'zkid_already_assigned')) {
+        this.pendingZkMappings.delete(socioId);
+      } else if (attempt < 3) {
+        setTimeout(() => this._emitZkMapping(socioId, zkId, attempt + 1), 2000);
+      }
+    });
+  }
+
+  _flushPendingZkMappings() {
+    for (const [socioId, zkId] of this.pendingZkMappings.entries()) {
+      this._emitZkMapping(socioId, zkId, 0);
+    }
   }
 }
 

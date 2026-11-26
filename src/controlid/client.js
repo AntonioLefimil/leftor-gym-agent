@@ -143,11 +143,15 @@ class ControlIDClient extends EventEmitter {
     this.pollInterval = null;
     this.lastLogId = null;
     this.isPolling = false;
+    this.isPollingUsers = false;
+    this.lastUserSignature = null;
+    this._userSyncChain = Promise.resolve();
+    this._createdZkBySocioId = new Map();
   }
 
-  // ─── Petición HTTP auxiliar ─────────────────────────────────
-  async _request(path, method = 'POST', data = null) {
-    return new Promise((resolve, reject) => {
+  // ─── Petición HTTP auxiliar (con auto-renovación ante Invalid session) ───
+  async _request(path, method = 'POST', data = null, isRetry = false) {
+    const res = await new Promise((resolve, reject) => {
       const payload = data ? JSON.stringify(data) : '{}';
       const options = {
         hostname: this.ip,
@@ -155,21 +159,21 @@ class ControlIDClient extends EventEmitter {
         path: path,
         method: method,
         headers: {
-          'Content-Type': 'application/json',
+          'Content-Type': 'application/json; charset=utf-8',
           'Content-Length': Buffer.byteLength(payload)
         },
-        timeout: 4000
+        timeout: 5000
       };
 
-      const req = http.request(options, (res) => {
+      const req = http.request(options, (httpRes) => {
         let body = '';
-        res.on('data', chunk => body += chunk);
-        res.on('end', () => {
+        httpRes.on('data', chunk => body += chunk);
+        httpRes.on('end', () => {
           try {
             const parsed = JSON.parse(body || '{}');
-            resolve({ status: res.statusCode, data: parsed });
+            resolve({ status: httpRes.statusCode, data: parsed });
           } catch (e) {
-            resolve({ status: res.statusCode, raw: body });
+            resolve({ status: httpRes.statusCode, raw: body });
           }
         });
       });
@@ -183,6 +187,14 @@ class ControlIDClient extends EventEmitter {
       req.write(payload);
       req.end();
     });
+
+    if (!isRetry && !path.startsWith('/login.fcgi') && res.data && res.data.error === 'Invalid session') {
+      await this.login();
+      const refreshedPath = path.replace(/session=[^&]+/, `session=${this.session}`);
+      return this._request(refreshedPath, method, data, true);
+    }
+
+    return res;
   }
 
   // ─── Iniciar Sesión ─────────────────────────────────────────
@@ -262,40 +274,57 @@ class ControlIDClient extends EventEmitter {
     this.userPollInterval = setInterval(() => this._pollNuevosUsuarios(), 5000);
   }
 
+  _buildUsersSignature(users = []) {
+    return users
+      .map(u => `${u.id}:${(u.registration || '').trim()}:${(u.name || '').trim()}`)
+      .sort()
+      .join('|');
+  }
+
   async _pollNuevosUsuarios() {
-    if (!this.isConnected || !this.session) return;
+    if (this.isPollingUsers || !this.isConnected || !this.session) return;
+    this.isPollingUsers = true;
     try {
       const res = await this._request(`/load_objects.fcgi?session=${this.session}`, 'POST', {
         object: 'users'
       });
       const users = res.data?.users || [];
-      if (this.lastKnownUserCount === undefined) {
+      const sig = this._buildUsersSignature(users);
+
+      if (this.lastKnownUserCount === undefined || this.lastUserSignature === null) {
         this.lastKnownUserCount = users.length;
+        this.lastUserSignature = sig;
         return;
       }
-      if (users.length !== this.lastKnownUserCount) {
-        console.log(`[Control iD] 🆕 Cambio detectado en usuarios del tótem (${this.lastKnownUserCount} -> ${users.length}). Auto-asignando horario 00:00 - 23:59...`);
+
+      if (sig !== this.lastUserSignature) {
+        const countChanged = users.length !== this.lastKnownUserCount;
+        console.log(`[Control iD] 🆕 Cambio detectado en padrón del tótem (${this.lastKnownUserCount} -> ${users.length}). Reconciliando con la nube...`);
         this.lastKnownUserCount = users.length;
+        this.lastUserSignature = sig;
 
-        // Auto-asignar horario total y permisos 24/7 a cualquier usuario nuevo inmediatamente
-        await this.asegurarHorarioTotal().catch(err => {
-          console.warn('[Control iD] Aviso auto-asignando horario a nuevos usuarios:', err.message);
-        });
-
-        // Intentar enriquecer fotos de los usuarios más recientes
-        for (const u of users) {
-          if (!u.foto) {
-            try {
-              const foto = await this.obtenerFotoUsuario(u.id);
-              if (foto) u.foto = foto;
-            } catch (_) {}
-          }
+        if (countChanged) {
+          await this.asegurarHorarioTotal().catch(err => {
+            console.warn('[Control iD] Aviso auto-asignando horario 24/7:', err.message);
+          });
         }
 
-        this.emit('usersChanged', users);
+        // Enviar únicamente metadatos livianos (~15 KB) sin fotos Base64 para no exceder el límite de 1 MB de Socket.IO
+        const cleanUsers = users.map(u => ({
+          id: u.id,
+          name: u.name,
+          registration: u.registration,
+          begin_time: u.begin_time,
+          end_time: u.end_time,
+          last_access: u.last_access
+        }));
+
+        this.emit('usersChanged', cleanUsers);
       }
     } catch (e) {
       // Error silencioso en polling de usuarios
+    } finally {
+      this.isPollingUsers = false;
     }
   }
 
@@ -473,8 +502,15 @@ class ControlIDClient extends EventEmitter {
     }
   }
 
-  // ─── Crear o Actualizar Socio desde la Web en el Tótem ──────
+  // ─── Crear o Actualizar Socio desde la Web en el Tótem (Serializado con Mutex) ──────
   async crearOActualizarUsuario(socio) {
+    const runTask = () => this._crearOActualizarUsuarioInterno(socio);
+    const next = this._userSyncChain.then(runTask, runTask);
+    this._userSyncChain = next.catch(() => null);
+    return next;
+  }
+
+  async _crearOActualizarUsuarioInterno(socio) {
     try {
       if (!this.session) await this.login();
 
@@ -489,57 +525,92 @@ class ControlIDClient extends EventEmitter {
         ? 'BLOQUEADO (end_time=1)'
         : (endTime === 0 ? 'LIBRE STAFF (end_time=0)' : `VIGENTE hasta ${formatTotemRawTime(endTime)}`);
 
-      // Buscar si el usuario ya existe por ID de tótem (zkId) o registration (RUT)
-      let userIdEnTotem = socio.zkId ? parseInt(socio.zkId) : null;
+      const zkEnMemoria = (!socio.zkId && socio.id && this._createdZkBySocioId.has(socio.id))
+        ? this._createdZkBySocioId.get(socio.id)
+        : null;
+      let userIdEnTotem = socio.zkId ? parseInt(socio.zkId, 10) : zkEnMemoria;
 
-      if (!userIdEnTotem && registration) {
-        const busqueda = await this._request(`/load_objects.fcgi?session=${this.session}`, 'POST', {
-          object: 'users',
-          where: { users: { registration } }
+      // Cargar padrón actual del tótem para validar existencia real y evitar colisiones
+      const allUsersRes = await this._request(`/load_objects.fcgi?session=${this.session}`, 'POST', {
+        object: 'users',
+      });
+      const users = allUsersRes.data?.users || [];
+      const normRut = (r) => String(r || '').replace(/[.\-\s]/g, '').toUpperCase().trim();
+      const normName = (str) => String(str || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\b(visita|totem)\b/g, ' ')
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      // Si venía con zkId pero ese ID fue borrado físicamente en el tótem:
+      if (userIdEnTotem && !users.some(u => Number(u.id) === Number(userIdEnTotem))) {
+        if (!socio.id || String(registration).startsWith('FUSED-') || String(registration).startsWith('NO-WEB-')) {
+          // Ficha archivada o ya inexistente en tótem: nada que recrear
+          return { id: userIdEnTotem, skipped: true, endTime };
+        }
+        userIdEnTotem = null;
+      }
+
+      // Buscar por RUT / registration normalizado (nunca para fichas archivadas FUSED-)
+      if (!userIdEnTotem && registration && !String(registration).startsWith('FUSED-') && !String(registration).startsWith('NO-WEB-')) {
+        const regClean = normRut(registration);
+        const matchRut = users.find(u => {
+          if (!u.registration) return false;
+          return u.registration.trim().toUpperCase() === registration.trim().toUpperCase()
+            || (regClean.length >= 7 && normRut(u.registration) === regClean);
         });
-        if (busqueda.data?.users?.length > 0) {
-          userIdEnTotem = busqueda.data.users[0].id;
+        if (matchRut) {
+          userIdEnTotem = matchRut.id;
         }
       }
 
-      // Si aún no se encontró, buscar automáticamente por coincidencia de nombre en el tótem
-      if (!userIdEnTotem && nombreCompleto) {
-        try {
-          const busquedaNombre = await this._request(`/load_objects.fcgi?session=${this.session}`, 'POST', {
-            object: 'users',
-          });
-          const users = busquedaNombre.data?.users || [];
-          const norm = (str) => (str || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-          const target = norm(nombreCompleto);
-          const match = users.find(u => {
-            const uNorm = norm(u.name);
-            return uNorm && (uNorm === target || (target.length > 5 && uNorm.includes(target)) || (uNorm.length > 5 && target.includes(uNorm)));
-          });
-          if (match) {
-            userIdEnTotem = match.id;
-            console.log(`[Control iD] 🔗 Vinculación automática: '${nombreCompleto}' vinculado con usuario #${match.id} ('${match.name}') en el tótem.`);
+      // Buscar únicamente por coincidencia EXACTA de nombre completo (>= 2 palabras), NUNCA substring parcial
+      if (!userIdEnTotem && nombreCompleto && !String(registration).startsWith('FUSED-') && !String(registration).startsWith('NO-WEB-')) {
+        const target = normName(nombreCompleto);
+        const targetWords = target.split(' ').filter(Boolean);
+        if (targetWords.length >= 2) {
+          const matchesNombre = users.filter(u => normName(u.name) === target);
+          if (matchesNombre.length === 1) {
+            userIdEnTotem = matchesNombre[0].id;
+            console.log(`[Control iD] 🔗 Vinculación exacta: '${nombreCompleto}' vinculado con usuario #${userIdEnTotem} en el tótem.`);
           }
-        } catch (e) {
-          console.warn(`[Control iD] Error en búsqueda por nombre en tótem:`, e.message);
         }
       }
 
       if (userIdEnTotem) {
-        // Actualizar usuario en el tótem
+        if (socio.id) {
+          this._createdZkBySocioId.set(socio.id, userIdEnTotem);
+        }
+        const esSoloBloqueo = !socio.id || String(registration).startsWith('FUSED-') || String(registration).startsWith('NO-WEB-');
+        const valuesUpdate = esSoloBloqueo
+          ? { begin_time: beginTime, end_time: endTime }
+          : {
+              name: nombreCompleto,
+              registration: registration,
+              begin_time: beginTime,
+              end_time: endTime
+            };
+
         console.log(`[Control iD] 🔄 Actualizando socio en tótem #${userIdEnTotem} (${nombreCompleto}) -> ${etiquetaVigencia}...`);
         await this._request(`/modify_objects.fcgi?session=${this.session}`, 'POST', {
           object: 'users',
-          values: {
-            name: nombreCompleto,
-            registration: registration,
-            begin_time: beginTime,
-            end_time: endTime
-          },
+          values: valuesUpdate,
           where: { users: { id: userIdEnTotem } }
         });
+
+        const updatedUsers = users.map(u => Number(u.id) === Number(userIdEnTotem) ? { ...u, ...valuesUpdate } : u);
+        this.lastKnownUserCount = updatedUsers.length;
+        this.lastUserSignature = this._buildUsersSignature(updatedUsers);
+
         console.log(`[Control iD] ✅ Socio #${userIdEnTotem} actualizado (${etiquetaVigencia}).`);
         return { id: userIdEnTotem, updated: true, endTime };
       } else {
+        if (!socio.id || String(registration).startsWith('FUSED-') || String(registration).startsWith('NO-WEB-')) {
+          return false;
+        }
         // Crear nuevo usuario en el tótem
         console.log(`[Control iD] ➕ Creando nuevo socio en el tótem: ${nombreCompleto} (RUT: ${registration}) -> ${etiquetaVigencia}...`);
         const crearRes = await this._request(`/create_objects.fcgi?session=${this.session}`, 'POST', {
@@ -556,11 +627,17 @@ class ControlIDClient extends EventEmitter {
 
         const newId = crearRes.data?.ids?.[0];
         if (newId) {
+          this._createdZkBySocioId.set(socio.id, newId);
           // Asignar al grupo 1 para que tenga horario 24/7 sujeto a end_time
           await this._request(`/create_objects.fcgi?session=${this.session}`, 'POST', {
             object: 'user_groups',
             values: [{ user_id: newId, group_id: 1 }]
           });
+
+          const updatedUsers = [...users, { id: newId, name: nombreCompleto, registration, begin_time: beginTime, end_time: endTime }];
+          this.lastKnownUserCount = updatedUsers.length;
+          this.lastUserSignature = this._buildUsersSignature(updatedUsers);
+
           console.log(`[Control iD] ✅ Socio #${newId} creado en el molinete (${etiquetaVigencia}).`);
           return { id: newId, created: true, endTime };
         }
@@ -591,7 +668,7 @@ class ControlIDClient extends EventEmitter {
   }
 
   // ─── Sincronización Masiva Eficiente de Vigencias y Bloqueos (Diff en 1 consulta) ───
-  async sincronizarVigenciasMasivas(socios = []) {
+  async sincronizarVigenciasMasivas(socios = [], opts = {}) {
     try {
       if (!this.session) await this.login();
       const res = await this._request(`/load_objects.fcgi?session=${this.session}`, 'POST', {
@@ -599,11 +676,13 @@ class ControlIDClient extends EventEmitter {
       });
       const users = (res.data && res.data.users) ? res.data.users : [];
       if (users.length === 0) {
-        return { revisados: 0, actualizados: 0, bloqueados: 0, habilitados: 0 };
+        return { revisados: 0, actualizados: 0, bloqueados: 0, habilitados: 0, huerfanosBloqueados: 0 };
       }
 
       const byId = new Map();
       const byReg = new Map();
+      const matchedTotemIds = new Set();
+      const idsProtegidos = new Set(Array.isArray(opts.idsTotemProtegidos) ? opts.idsTotemProtegidos.map(Number) : [2, 3, 24, 35, 81, 82, 172]);
       const normRut = (r) => String(r || '').replace(/[.\-\s]/g, '').toUpperCase();
 
       for (const u of users) {
@@ -617,12 +696,14 @@ class ControlIDClient extends EventEmitter {
       let actualizados = 0;
       let bloqueados = 0;
       let habilitados = 0;
+      let huerfanosBloqueados = 0;
 
       for (const socio of socios) {
         const target = (socio.zkId && byId.get(Number(socio.zkId)))
-          || (socio.rut && !String(socio.rut).startsWith('TOTEM-') && byReg.get(normRut(socio.rut)));
+          || (socio.rut && !String(socio.rut).startsWith('TOTEM-') && !String(socio.rut).startsWith('FUSED-') && byReg.get(normRut(socio.rut)));
         if (!target) continue;
 
+        matchedTotemIds.add(Number(target.id));
         revisados++;
         const desiredBegin = 0;
         const desiredEnd = calcularEndTimeSocio(socio);
@@ -646,11 +727,35 @@ class ControlIDClient extends EventEmitter {
         }
       }
 
-      console.log(`[Control iD] 🛡️ Vigencias reconciliadas en tótem: ${revisados} revisados, ${actualizados} modificados (${habilitados} con acceso activo, ${bloqueados} bloqueados sin plan/vencidos).`);
-      return { revisados, actualizados, bloqueados, habilitados };
+      // Bloquear en el molinete (end_time = 1) cualquier ID creado directo en pantalla que no exista en la Web (protegiendo Staff / Lefimil)
+      if (opts.bloquearNoRegistradosWeb !== false) {
+        for (const u of users) {
+          const idNum = Number(u.id);
+          if (matchedTotemIds.has(idNum)) continue;
+          const regClean = normRut(u.registration);
+          const esProtegido =
+            idsProtegidos.has(idNum) ||
+            /lefimil/i.test(u.name || '') ||
+            ['65273713', '211067349', '211067357', '191444388'].includes(regClean);
+          if (esProtegido) continue;
+
+          if (Number(u.end_time) !== 1 || Number(u.begin_time || 0) !== 0) {
+            await this._request(`/modify_objects.fcgi?session=${this.session}`, 'POST', {
+              object: 'users',
+              values: { begin_time: 0, end_time: 1 },
+              where: { users: { id: idNum } }
+            }).catch(() => null);
+            huerfanosBloqueados++;
+            actualizados++;
+          }
+        }
+      }
+
+      console.log(`[Control iD] 🛡️ Vigencias reconciliadas en tótem: ${revisados} revisados, ${actualizados} modificados (${habilitados} activos, ${bloqueados} bloqueados BD, ${huerfanosBloqueados} no-Web bloqueados).`);
+      return { revisados, actualizados, bloqueados, habilitados, huerfanosBloqueados };
     } catch (e) {
       console.error(`[Control iD] ⚠️ Error en sincronizarVigenciasMasivas:`, e.message);
-      return { revisados: 0, actualizados: 0, bloqueados: 0, habilitados: 0, error: e.message };
+      return { revisados: 0, actualizados: 0, bloqueados: 0, habilitados: 0, huerfanosBloqueados: 0, error: e.message };
     }
   }
 

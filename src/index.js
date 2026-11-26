@@ -178,13 +178,21 @@ hardwareClient.on('usersChanged', (usuarios) => {
 
 gateway.on('socioUpdated', async (socio) => {
   console.log(`[Main] 📢 Notificación recibida: Socio ${socio.nombre} actualizado en la web`);
-  cache.actualizarSocio(socio);
+  if (socio && socio.zkId && socio.id) {
+    cache.actualizarSocio(socio);
+  }
 
   // Enviar inmediatamente al tótem (crear o actualizar en Control iD)
   if (typeof hardwareClient.crearOActualizarUsuario === 'function') {
     const res = await hardwareClient.crearOActualizarUsuario(socio);
-    if (res && res.id && !socio.zkId) {
-      gateway.sincronizarZkId(socio.id, String(res.id));
+    if (res && res.id) {
+      const zkAsignado = String(res.id);
+      if (socio.id) {
+        cache.actualizarSocio({ ...socio, zkId: socio.zkId || zkAsignado });
+      }
+      if (socio.id && !socio.zkId && !res.skipped) {
+        gateway.sincronizarZkId(socio.id, zkAsignado);
+      }
     }
   }
 });
@@ -234,7 +242,10 @@ gateway.on('syncTotemVigencias', async (data, ack) => {
       cache.actualizarSociosMasivo(lista);
     }
     if (typeof hardwareClient.sincronizarVigenciasMasivas === 'function') {
-      await hardwareClient.sincronizarVigenciasMasivas(lista);
+      await hardwareClient.sincronizarVigenciasMasivas(lista, {
+        bloquearNoRegistradosWeb: data ? data.bloquearNoRegistradosWeb !== false : true,
+        idsTotemProtegidos: data && data.idsTotemProtegidos
+      });
     }
   } catch (err) {
     console.error('[Main] ❌ Error sincronizando vigencias en tótem:', err.message);

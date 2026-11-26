@@ -37,7 +37,10 @@ git pull origin main
 
 echo ""
 echo "[2/4] Deteniendo proceso anterior del agente..."
-# Matar instancias previas para liberar memoria RAM
+PLIST_PATH="$HOME/Library/LaunchAgents/cl.leftorsport.gymagent.plist"
+if [ -f "$PLIST_PATH" ]; then
+    launchctl unload "$PLIST_PATH" 2>/dev/null || true
+fi
 pkill -f "dist/bundle.js" 2>/dev/null || true
 pkill -f "src/index.js" 2>/dev/null || true
 sleep 1
@@ -49,7 +52,11 @@ echo "[3/4] Aplicando horario 00:00 - 23:59 (24/7) y sincronizando reloj oficial
 echo ""
 echo "[4/4] Iniciando el agente de recepción con la nueva versión..."
 mkdir -p "$DIR/logs"
-nohup "$NODE_BIN" dist/bundle.js > "$DIR/logs/agent.log" 2>&1 &
+if [ -f "$PLIST_PATH" ]; then
+    launchctl load "$PLIST_PATH" 2>/dev/null || nohup "$NODE_BIN" dist/bundle.js > "$DIR/logs/agent.log" 2>&1 &
+else
+    nohup "$NODE_BIN" dist/bundle.js > "$DIR/logs/agent.log" 2>&1 &
+fi
 
 sleep 2
 if pgrep -f "dist/bundle.js" >/dev/null; then
