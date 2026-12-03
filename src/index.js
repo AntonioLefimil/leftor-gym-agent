@@ -88,7 +88,7 @@ const candidateConfigPaths = [
 let configPath = candidateConfigPaths.find((p) => fs.existsSync(p)) || candidateConfigPaths[0];
 let config = {
   molinete: { ip: '192.168.0.100', puerto: 80 },
-  servidor: { url: 'https://leftor-gym-app.onrender.com', wsNamespace: '/agent', apiKey: 'dev_agent_api_key_local' },
+  servidor: { url: 'https://leftor-gym-app.onrender.com', wsNamespace: '/agent', apiKey: process.env.AGENT_API_KEY || '' },
   offline: { cachePath: path.resolve(process.cwd(), 'data/cache.json') }
 };
 
@@ -367,12 +367,16 @@ hardwareClient.conectar();
 gateway.conectar();
 
 // ─── Tareas Periódicas de Mantenimiento y Sincronización ──────
+let deltaSyncInProgress = false;
+let usersReconcileInProgress = false;
 
 // 1. Sincronización Delta de accesos cada 2 minutos
-setInterval(async () => {
+const deltaTimer = setInterval(async () => {
+  if (deltaSyncInProgress) return;
   if (gateway.isConnected && typeof hardwareClient.obtenerHistorialDelta === 'function') {
     const syncState = cache.getSyncState();
     if (syncState.historicoCompletado) {
+      deltaSyncInProgress = true;
       try {
         const delta = await hardwareClient.obtenerHistorialDelta(syncState.ultimoLogId || 0);
         if (delta && delta.length > 0) {
@@ -383,13 +387,18 @@ setInterval(async () => {
           }
         }
       } catch (_) {}
+      finally {
+        deltaSyncInProgress = false;
+      }
     }
   }
 }, 120000); // 2 minutos
 
 // 2. Reconciliación de integridad de socios cada 15 minutos
-setInterval(async () => {
+const reconcileTimer = setInterval(async () => {
+  if (usersReconcileInProgress) return;
   if (gateway.isConnected && typeof hardwareClient.obtenerUsuariosCompletos === 'function') {
+    usersReconcileInProgress = true;
     console.log('[Main] 🩺 [15 min] Ejecutando reconciliación periódica de socios con la nube...');
     try {
       const usuarios = await hardwareClient.obtenerUsuariosCompletos();
@@ -397,6 +406,28 @@ setInterval(async () => {
         gateway.sincronizarUsuariosTotem(usuarios);
       }
     } catch (_) {}
+    finally {
+      usersReconcileInProgress = false;
+    }
   }
 }, 900000); // 15 minutos
+
+// Cierre ordenado ante SIGINT/SIGTERM
+function shutdown(signal) {
+  console.log(`[Main] Señal ${signal} recibida. Cerrando agente de forma limpia...`);
+  clearInterval(deltaTimer);
+  clearInterval(reconcileTimer);
+  try {
+    if (gateway.socket) gateway.socket.disconnect();
+  } catch (_) {}
+  try {
+    logStream.end(() => process.exit(0));
+  } catch (_) {
+    process.exit(0);
+  }
+  setTimeout(() => process.exit(0), 1500).unref();
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 

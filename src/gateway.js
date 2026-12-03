@@ -1,23 +1,28 @@
 const io = require('socket.io-client');
 const EventEmitter = require('events');
+const pkg = require('../package.json');
 
 class GatewayClient extends EventEmitter {
-  constructor(config) {
+  constructor(config = {}) {
     super();
-    this.serverUrl = config.url || 'https://api.leftorsport.cl';
+    this.serverUrl = process.env.SERVER_URL || config.url || 'https://api.leftorsport.cl';
     this.namespace = config.wsNamespace || '/agent';
-    this.apiKey = config.apiKey || 'dev_agent_api_key_local';
+    this.apiKey = process.env.AGENT_API_KEY || config.apiKey || '';
+    this.agentVersion = `${pkg.version || '2.1.0'}-remediacion-360`;
     this.socket = null;
     this.isConnected = false;
     this.pendingZkMappings = new Map();
   }
 
   conectar() {
+    if (!this.apiKey) {
+      console.error('[Gateway] ❌ AGENT_API_KEY no configurada en config.json ni en variables de entorno.');
+    }
     const fullUrl = `${this.serverUrl}${this.namespace}`;
-    console.log(`[Gateway] Conectando WebSocket a ${fullUrl}...`);
+    console.log(`[Gateway] Conectando WebSocket a ${fullUrl} (v${this.agentVersion})...`);
 
     this.socket = io(fullUrl, {
-      auth: { apiKey: this.apiKey, version: '2026.11.26-v2' },
+      auth: { apiKey: this.apiKey, version: this.agentVersion },
       reconnection: true,
       reconnectionDelay: 3000,
       transports: ['websocket', 'polling']

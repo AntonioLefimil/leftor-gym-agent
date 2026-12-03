@@ -6,7 +6,7 @@ const https = require('https');
 
 const RENDER_BASE = 'leftor-gym-app.onrender.com';
 const ADMIN_EMAIL = 'admin@leftorsport.cl';
-const ADMIN_PASS = 'admin123';
+const ADMIN_PASS = process.env.ADMIN_PASSWORD || '';
 
 function requestJson(options, body = null) {
   return new Promise((resolve, reject) => {

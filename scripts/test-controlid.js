@@ -1,6 +1,9 @@
 const http = require('http');
 
-const data = JSON.stringify({ login: 'admin', password: 'admin' });
+const data = JSON.stringify({
+  login: process.env.CONTROLID_USER || 'admin',
+  password: process.env.CONTROLID_PASSWORD || ''
+});
 
 const req = http.request({
   hostname: '192.168.0.100',

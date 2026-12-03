@@ -50,7 +50,10 @@ async function run() {
   console.log('========================================================================\n');
 
   console.log('1. Conectando al tótem en http://' + TOTEM_IP + '...');
-  const loginRes = await post('/login.fcgi', { login: 'admin', password: 'admin' });
+  const loginRes = await post('/login.fcgi', {
+    login: process.env.CONTROLID_USER || 'admin',
+    password: process.env.CONTROLID_PASSWORD || ''
+  });
   if (!loginRes.session) {
     console.error('❌ Error de autenticación:', loginRes);
     return;

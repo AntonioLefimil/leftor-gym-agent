@@ -10,7 +10,7 @@ const https = require('https');
 // Configuración de conexión a Render
 const RENDER_BASE = 'https://leftor-gym-app.onrender.com';
 const ADMIN_EMAIL = 'admin@leftorsport.cl';
-const ADMIN_PASS = 'admin123';
+const ADMIN_PASS = process.env.ADMIN_PASSWORD || '';
 
 // ─── Utilidad Módulo 11 ───────────────────────────────────────
 function validarRutChileno(rut) {

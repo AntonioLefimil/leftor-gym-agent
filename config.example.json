@@ -1,13 +1,17 @@
 {
-  "deviceType": "controlid",
-  "controlid": {
+  "molinete": {
+    "tipo": "controlid",
     "ip": "192.168.0.100",
-    "port": 80,
-    "login": "REEMPLAZAR_USUARIO_TOTEM",
+    "puerto": 80,
+    "user": "REEMPLAZAR_USUARIO_TOTEM",
     "password": "REEMPLAZAR_PASSWORD_TOTEM"
   },
-  "cloud": {
-    "url": "https://TU_BACKEND_URL/agent",
-    "apiKey": "REEMPLAZAR_CON_AGENT_API_KEY_256_BITS"
+  "servidor": {
+    "url": "https://api.leftorsport.cl",
+    "wsNamespace": "/agent",
+    "apiKey": "REEMPLAZAR_CON_AGENT_API_KEY_DE_RENDER"
+  },
+  "offline": {
+    "cachePath": "data/cache.json"
   }
 }

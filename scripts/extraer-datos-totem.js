@@ -38,7 +38,10 @@ function post(endpoint, data = {}) {
 
 async function exportar() {
   console.log('🔒 [1/4] Conectando en modo SOLO LECTURA a Control iD...');
-  const loginRes = await post('/login.fcgi', { login: 'admin', password: 'admin' });
+  const loginRes = await post('/login.fcgi', {
+    login: process.env.CONTROLID_USER || 'admin',
+    password: process.env.CONTROLID_PASSWORD || ''
+  });
   if (!loginRes.session) {
     throw new Error('No se pudo autenticar: ' + JSON.stringify(loginRes));
   }

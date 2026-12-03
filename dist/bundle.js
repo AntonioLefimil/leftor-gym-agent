@@ -111,7 +111,7 @@ var require_client2 = __commonJS({
       let offset = "-04:00";
       try {
         const testDate = new Date(Date.UTC(y, d.getUTCMonth(), d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()));
-        const santiagoString = testDate.toLocaleString("en-US", { timeZone: "America/Santiago", timeZoneName: "short" });
+        const santiagoString = testDate.toLocaleString("en-US", { timeZone: "America/Santiago", timeZoneName: "shortOffset" });
         const match = santiagoString.match(/GMT([+-]?\d+)/);
         if (match) {
           const num = parseInt(match[1], 10);
@@ -202,10 +202,10 @@ var require_client2 = __commonJS({
     var ControlIDClient2 = class extends EventEmitter {
       constructor(config2 = {}) {
         super();
-        this.ip = config2.ip || "192.168.0.100";
-        this.port = config2.puerto || 80;
-        this.user = config2.user || "admin";
-        this.password = config2.password || "admin";
+        this.ip = process.env.CONTROLID_IP || config2.ip || "192.168.0.100";
+        this.port = Number(process.env.CONTROLID_PORT || config2.puerto || 80);
+        this.user = process.env.CONTROLID_USER || config2.login || config2.user || "admin";
+        this.password = process.env.CONTROLID_PASSWORD || config2.password || "admin";
         this.session = null;
         this.isConnected = false;
         this.pollInterval = null;
@@ -215,6 +215,42 @@ var require_client2 = __commonJS({
         this.lastUserSignature = null;
         this._userSyncChain = Promise.resolve();
         this._createdZkBySocioId = /* @__PURE__ */ new Map();
+        this._defaultAccessRuleId = 1;
+      }
+      // ─── Garantizar grupo 1 y regla de acceso 24/7 directa para un usuario específico ───
+      async _asegurarPermisosUsuario(userId) {
+        var _a2, _b;
+        const idNum = parseInt(userId, 10);
+        if (!idNum || isNaN(idNum)) return;
+        const ruleId = this._defaultAccessRuleId || 1;
+        try {
+          const [ugRes, uarRes] = await Promise.all([
+            this._request(`/load_objects.fcgi?session=${this.session}`, "POST", {
+              object: "user_groups",
+              where: { user_groups: { user_id: idNum } }
+            }).catch(() => null),
+            this._request(`/load_objects.fcgi?session=${this.session}`, "POST", {
+              object: "user_access_rules",
+              where: { user_access_rules: { user_id: idNum } }
+            }).catch(() => null)
+          ]);
+          const grupos = ((_a2 = ugRes == null ? void 0 : ugRes.data) == null ? void 0 : _a2.user_groups) || [];
+          if (!grupos.some((g) => Number(g.group_id) === 1)) {
+            await this._request(`/create_objects.fcgi?session=${this.session}`, "POST", {
+              object: "user_groups",
+              values: [{ user_id: idNum, group_id: 1 }]
+            }).catch(() => null);
+          }
+          const reglas = ((_b = uarRes == null ? void 0 : uarRes.data) == null ? void 0 : _b.user_access_rules) || [];
+          if (!reglas.some((r) => Number(r.access_rule_id) === Number(ruleId))) {
+            await this._request(`/create_objects.fcgi?session=${this.session}`, "POST", {
+              object: "user_access_rules",
+              values: [{ user_id: idNum, access_rule_id: ruleId }]
+            }).catch(() => null);
+          }
+        } catch (e) {
+          console.warn(`[Control iD] Aviso asegurando permisos para usuario #${idNum}:`, e.message);
+        }
       }
       // ─── Petición HTTP auxiliar (con auto-renovación ante Invalid session) ───
       async _request(path2, method = "POST", data = null, isRetry = false) {
@@ -580,6 +616,9 @@ var require_client2 = __commonJS({
               values: valuesUpdate,
               where: { users: { id: userIdEnTotem } }
             });
+            if (endTime !== 1) {
+              await this._asegurarPermisosUsuario(userIdEnTotem);
+            }
             const updatedUsers = users.map((u) => Number(u.id) === Number(userIdEnTotem) ? { ...u, ...valuesUpdate } : u);
             this.lastKnownUserCount = updatedUsers.length;
             this.lastUserSignature = this._buildUsersSignature(updatedUsers);
@@ -604,10 +643,7 @@ var require_client2 = __commonJS({
             const newId = (_c = (_b = crearRes.data) == null ? void 0 : _b.ids) == null ? void 0 : _c[0];
             if (newId) {
               this._createdZkBySocioId.set(socio.id, newId);
-              await this._request(`/create_objects.fcgi?session=${this.session}`, "POST", {
-                object: "user_groups",
-                values: [{ user_id: newId, group_id: 1 }]
-              });
+              await this._asegurarPermisosUsuario(newId);
               const updatedUsers = [...users, { id: newId, name: nombreCompleto, registration, begin_time: beginTime, end_time: endTime }];
               this.lastKnownUserCount = updatedUsers.length;
               this.lastUserSignature = this._buildUsersSignature(updatedUsers);
@@ -652,7 +688,7 @@ var require_client2 = __commonJS({
           const byId = /* @__PURE__ */ new Map();
           const byReg = /* @__PURE__ */ new Map();
           const matchedTotemIds = /* @__PURE__ */ new Set();
-          const idsProtegidos = new Set(Array.isArray(opts.idsTotemProtegidos) ? opts.idsTotemProtegidos.map(Number) : [2, 3, 24, 35, 81, 82, 172]);
+          const idsProtegidos = new Set(Array.isArray(opts.idsTotemProtegidos) ? opts.idsTotemProtegidos.map(Number) : []);
           const normRut = (r) => String(r || "").replace(/[.\-\s]/g, "").toUpperCase();
           for (const u of users) {
             byId.set(Number(u.id), u);
@@ -685,6 +721,9 @@ var require_client2 = __commonJS({
                 },
                 where: { users: { id: target.id } }
               }).catch(() => null);
+              if (desiredEnd !== 1 && currentEnd === 1) {
+                await this._asegurarPermisosUsuario(target.id);
+              }
               actualizados++;
             }
           }
@@ -692,8 +731,7 @@ var require_client2 = __commonJS({
             for (const u of users) {
               const idNum = Number(u.id);
               if (matchedTotemIds.has(idNum)) continue;
-              const regClean = normRut(u.registration);
-              const esProtegido = idsProtegidos.has(idNum) || /lefimil/i.test(u.name || "") || ["65273713", "211067349", "211067357", "191444388"].includes(regClean);
+              const esProtegido = idsProtegidos.has(idNum);
               if (esProtegido) continue;
               if (Number(u.end_time) !== 1 || Number(u.begin_time || 0) !== 0) {
                 await this._request(`/modify_objects.fcgi?session=${this.session}`, "POST", {
@@ -875,6 +913,7 @@ var require_client2 = __commonJS({
           } else {
             accessRuleId = accessRules[0].id;
           }
+          this._defaultAccessRuleId = accessRuleId;
           try {
             await this._request(`/create_objects.fcgi?session=${this.session}`, "POST", {
               object: "access_rule_time_zones",
@@ -9866,26 +9905,56 @@ var require_cjs5 = __commonJS({
   }
 });
 
+// package.json
+var require_package = __commonJS({
+  "package.json"(exports2, module2) {
+    module2.exports = {
+      name: "leftor-gym-agent",
+      version: "2.1.0",
+      description: "LefTor Sport Gym \u2014 Reception Agent (Hardware & Turnstile Bridge)",
+      main: "src/index.js",
+      scripts: {
+        start: "node src/index.js",
+        dev: "node src/index.js",
+        test: "node --test",
+        build: "esbuild src/index.js --bundle --platform=node --target=node12 --outfile=dist/bundle.js"
+      },
+      bin: "dist/bundle.js",
+      dependencies: {
+        "socket.io-client": "^4.7.5"
+      },
+      devDependencies: {
+        esbuild: "^0.21.5"
+      }
+    };
+  }
+});
+
 // src/gateway.js
 var require_gateway = __commonJS({
   "src/gateway.js"(exports2, module2) {
     var io = require_cjs5();
     var EventEmitter = require("events");
+    var pkg = require_package();
     var GatewayClient2 = class extends EventEmitter {
-      constructor(config2) {
+      constructor(config2 = {}) {
         super();
-        this.serverUrl = config2.url || "https://api.leftorsport.cl";
+        this.serverUrl = process.env.SERVER_URL || config2.url || "https://api.leftorsport.cl";
         this.namespace = config2.wsNamespace || "/agent";
-        this.apiKey = config2.apiKey || "dev_agent_api_key_local";
+        this.apiKey = process.env.AGENT_API_KEY || config2.apiKey || "";
+        this.agentVersion = `${pkg.version || "2.1.0"}-remediacion-360`;
         this.socket = null;
         this.isConnected = false;
         this.pendingZkMappings = /* @__PURE__ */ new Map();
       }
       conectar() {
+        if (!this.apiKey) {
+          console.error("[Gateway] \u274C AGENT_API_KEY no configurada en config.json ni en variables de entorno.");
+        }
         const fullUrl = `${this.serverUrl}${this.namespace}`;
-        console.log(`[Gateway] Conectando WebSocket a ${fullUrl}...`);
+        console.log(`[Gateway] Conectando WebSocket a ${fullUrl} (v${this.agentVersion})...`);
         this.socket = io(fullUrl, {
-          auth: { apiKey: this.apiKey, version: "2026.11.26-v2" },
+          auth: { apiKey: this.apiKey, version: this.agentVersion },
           reconnection: true,
           reconnectionDelay: 3e3,
           transports: ["websocket", "polling"]
@@ -10074,7 +10143,9 @@ var require_cache = __commonJS({
       }
       guardar() {
         try {
-          fs2.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2), "utf-8");
+          const tmpPath = `${this.filePath}.tmp`;
+          fs2.writeFileSync(tmpPath, JSON.stringify(this.data, null, 2), { encoding: "utf-8", mode: 384 });
+          fs2.renameSync(tmpPath, this.filePath);
         } catch (err) {
           console.error("[Cache] Error guardando cach\xE9 local:", err.message);
         }
@@ -10138,7 +10209,7 @@ var require_cache = __commonJS({
       encolarEventoOffline(evento) {
         this.data.eventosPendientes.push({
           ...evento,
-          timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+          timestamp: evento.timestamp || (/* @__PURE__ */ new Date()).toISOString(),
           esOffline: true
         });
         this.guardar();
@@ -10183,12 +10254,37 @@ if (!fs.existsSync(logsDir)) {
   }
 }
 var logFilePath = path.join(logsDir, "agent.log");
-var logStream = fs.createWriteStream(logFilePath, { flags: "a" });
+var MAX_LOG_BYTES = 5 * 1024 * 1024;
+var logStream = fs.createWriteStream(logFilePath, { flags: "a", mode: 384 });
+function redactPii(text) {
+  return String(text).replace(/\b\d{1,2}\.?\d{3}\.?\d{3}-[\dkK]\b/g, "[RUT-REDACTED]").replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[EMAIL-REDACTED]");
+}
+function rotateLogIfNeeded() {
+  try {
+    if (fs.existsSync(logFilePath) && fs.statSync(logFilePath).size >= MAX_LOG_BYTES) {
+      logStream.end();
+      const backupPath = `${logFilePath}.1`;
+      fs.renameSync(logFilePath, backupPath);
+      logStream = fs.createWriteStream(logFilePath, { flags: "a", mode: 384 });
+    }
+  } catch (_) {
+  }
+}
 function appendLog(level, args) {
   const ts = (/* @__PURE__ */ new Date()).toISOString().replace("T", " ").substring(0, 19);
-  const text = args.map((arg) => typeof arg === "object" ? JSON.stringify(arg) : String(arg)).join(" ");
   try {
-    logStream.write(`[${ts}] [${level}] ${text}
+    rotateLogIfNeeded();
+    const text = args.map((arg) => {
+      if (typeof arg === "object" && arg !== null) {
+        try {
+          return JSON.stringify(arg);
+        } catch (_) {
+          return "[Unserializable Object]";
+        }
+      }
+      return String(arg);
+    }).join(" ");
+    logStream.write(`[${ts}] [${level}] ${redactPii(text)}
 `);
   } catch (_) {
   }
@@ -10218,7 +10314,7 @@ var candidateConfigPaths = [
 var configPath = candidateConfigPaths.find((p) => fs.existsSync(p)) || candidateConfigPaths[0];
 var config = {
   molinete: { ip: "192.168.0.100", puerto: 80 },
-  servidor: { url: "https://leftor-gym-app.onrender.com", wsNamespace: "/agent", apiKey: "dev_agent_api_key_local" },
+  servidor: { url: "https://leftor-gym-app.onrender.com", wsNamespace: "/agent", apiKey: process.env.AGENT_API_KEY || "" },
   offline: { cachePath: path.resolve(process.cwd(), "data/cache.json") }
 };
 if (fs.existsSync(configPath)) {
@@ -10257,8 +10353,16 @@ gateway.on("connected", async () => {
   console.log("[Main] \u2705 Conectado a la nube. Iniciando sincronizaci\xF3n...");
   const pendientes = cache.obtenerPendientes();
   if (pendientes.length > 0) {
-    gateway.sincronizarOffline(pendientes);
-    cache.limpiarPendientes();
+    try {
+      const ackPendientes = await gateway.sincronizarOffline(pendientes);
+      if (ackPendientes && (!ackPendientes.errores || ackPendientes.errores === 0)) {
+        cache.limpiarPendientes();
+      } else {
+        console.warn("[Main] \u26A0\uFE0F Sincronizaci\xF3n de cola offline sin ACK v\xE1lido; se conservan pendientes para reintento.");
+      }
+    } catch (e) {
+      console.warn("[Main] \u26A0\uFE0F Error sincronizando pendientes offline; se conservan en cach\xE9:", e.message);
+    }
   }
   if (typeof hardwareClient.obtenerUsuariosCompletos === "function") {
     try {
@@ -10279,14 +10383,18 @@ gateway.on("connected", async () => {
       if (historial && historial.length > 0) {
         console.log(`[Main] \u{1F4E4} Enviando ${historial.length} eventos hist\xF3ricos del t\xF3tem a la base de datos central...`);
         const res = await gateway.sincronizarOffline(historial);
-        const maxId = Math.max(...historial.map((h) => h.logId || 0));
-        cache.setSyncState({
-          historicoCompletado: true,
-          historicoConfirmadoPorServidor: true,
-          ultimoLogId: maxId,
-          totalHistorico: historial.length
-        });
-        console.log(`[Main] \u2705 Sincronizaci\xF3n hist\xF3rica completada y fijada en ID #${maxId}`);
+        if (res && (!res.errores || res.errores === 0)) {
+          const maxId = Math.max(...historial.map((h) => h.logId || 0));
+          cache.setSyncState({
+            historicoCompletado: true,
+            historicoConfirmadoPorServidor: true,
+            ultimoLogId: maxId,
+            totalHistorico: historial.length
+          });
+          console.log(`[Main] \u2705 Sincronizaci\xF3n hist\xF3rica completada y fijada en ID #${maxId}`);
+        } else {
+          console.warn("[Main] \u26A0\uFE0F Sincronizaci\xF3n hist\xF3rica sin ACK confirmado; se reintentar\xE1 en la pr\xF3xima conexi\xF3n.");
+        }
       } else {
         cache.setSyncState({ historicoCompletado: true, historicoConfirmadoPorServidor: true, ultimoLogId: 0 });
       }
@@ -10299,8 +10407,12 @@ gateway.on("connected", async () => {
       const delta = await hardwareClient.obtenerHistorialDelta(syncState.ultimoLogId || 0);
       if (delta && delta.length > 0) {
         const res = await gateway.sincronizarOffline(delta);
-        const maxId = Math.max(...delta.map((h) => h.logId || syncState.ultimoLogId));
-        cache.setSyncState({ ultimoLogId: maxId });
+        if (res && (!res.errores || res.errores === 0)) {
+          const maxId = Math.max(...delta.map((h) => h.logId || syncState.ultimoLogId));
+          cache.setSyncState({ ultimoLogId: maxId });
+        } else {
+          console.warn("[Main] \u26A0\uFE0F Delta sin ACK confirmado; se mantiene ultimoLogId para reintento.");
+        }
       }
     } catch (e) {
       console.warn("[Main] Aviso en sincronizaci\xF3n incremental:", e.message);
@@ -10422,7 +10534,9 @@ hardwareClient.on("verify", async (userId, timestamp, horaTotem, totemEvent) => 
   const nombreDisplay = socioInfo && socioInfo.nombre ? socioInfo.nombre : userId;
   if (accesoPermitido) {
     console.log(`[Main] \u2705 ACCESO AUTORIZADO \u2014 ${nombreDisplay}`);
-    hardwareClient.abrirMolinete();
+    if (totemEvent !== 7) {
+      hardwareClient.abrirMolinete();
+    }
   } else {
     console.log(`[Main] \u274C ACCESO DENEGADO \u2014 ${nombreDisplay}`);
     hardwareClient.denegarAcceso();
@@ -10435,24 +10549,34 @@ hardwareClient.on("verify", async (userId, timestamp, horaTotem, totemEvent) => 
 });
 hardwareClient.conectar();
 gateway.conectar();
-setInterval(async () => {
+var deltaSyncInProgress = false;
+var usersReconcileInProgress = false;
+var deltaTimer = setInterval(async () => {
+  if (deltaSyncInProgress) return;
   if (gateway.isConnected && typeof hardwareClient.obtenerHistorialDelta === "function") {
     const syncState = cache.getSyncState();
     if (syncState.historicoCompletado) {
+      deltaSyncInProgress = true;
       try {
         const delta = await hardwareClient.obtenerHistorialDelta(syncState.ultimoLogId || 0);
         if (delta && delta.length > 0) {
-          gateway.sincronizarOffline(delta);
-          const maxId = Math.max(...delta.map((h) => h.logId || syncState.ultimoLogId));
-          cache.setSyncState({ ultimoLogId: maxId });
+          const res = await gateway.sincronizarOffline(delta);
+          if (res && (!res.errores || res.errores === 0)) {
+            const maxId = Math.max(...delta.map((h) => h.logId || syncState.ultimoLogId));
+            cache.setSyncState({ ultimoLogId: maxId });
+          }
         }
       } catch (_) {
+      } finally {
+        deltaSyncInProgress = false;
       }
     }
   }
 }, 12e4);
-setInterval(async () => {
+var reconcileTimer = setInterval(async () => {
+  if (usersReconcileInProgress) return;
   if (gateway.isConnected && typeof hardwareClient.obtenerUsuariosCompletos === "function") {
+    usersReconcileInProgress = true;
     console.log("[Main] \u{1FA7A} [15 min] Ejecutando reconciliaci\xF3n peri\xF3dica de socios con la nube...");
     try {
       const usuarios = await hardwareClient.obtenerUsuariosCompletos();
@@ -10460,9 +10584,28 @@ setInterval(async () => {
         gateway.sincronizarUsuariosTotem(usuarios);
       }
     } catch (_) {
+    } finally {
+      usersReconcileInProgress = false;
     }
   }
 }, 9e5);
+function shutdown(signal) {
+  console.log(`[Main] Se\xF1al ${signal} recibida. Cerrando agente de forma limpia...`);
+  clearInterval(deltaTimer);
+  clearInterval(reconcileTimer);
+  try {
+    if (gateway.socket) gateway.socket.disconnect();
+  } catch (_) {
+  }
+  try {
+    logStream.end(() => process.exit(0));
+  } catch (_) {
+    process.exit(0);
+  }
+  setTimeout(() => process.exit(0), 1500).unref();
+}
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
 /*! Bundled license information:
 
 xmlhttprequest-ssl/lib/XMLHttpRequest.js:
