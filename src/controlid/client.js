@@ -15,11 +15,11 @@ function convertTotemTimeToISO(totemTimeSec) {
   const min = String(d.getUTCMinutes()).padStart(2, '0');
   const s = String(d.getUTCSeconds()).padStart(2, '0');
 
-  // Determinar offset dinámico de Chile (America/Santiago) para esa fecha
+  // Determinar offset dinámico exacto de Chile (America/Santiago) usando shortOffset
   let offset = '-04:00';
   try {
     const testDate = new Date(Date.UTC(y, d.getUTCMonth(), d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()));
-    const santiagoString = testDate.toLocaleString('en-US', { timeZone: 'America/Santiago', timeZoneName: 'short' });
+    const santiagoString = testDate.toLocaleString('en-US', { timeZone: 'America/Santiago', timeZoneName: 'shortOffset' });
     const match = santiagoString.match(/GMT([+-]?\d+)/);
     if (match) {
       const num = parseInt(match[1], 10);
@@ -134,10 +134,10 @@ function calcularEndTimeSocio(socio) {
 class ControlIDClient extends EventEmitter {
   constructor(config = {}) {
     super();
-    this.ip = config.ip || '192.168.0.100';
-    this.port = config.puerto || 80;
-    this.user = config.user || 'admin';
-    this.password = config.password || 'admin';
+    this.ip = process.env.CONTROLID_IP || config.ip || '192.168.0.100';
+    this.port = Number(process.env.CONTROLID_PORT || config.puerto || 80);
+    this.user = process.env.CONTROLID_USER || config.login || config.user || 'admin';
+    this.password = process.env.CONTROLID_PASSWORD || config.password || 'admin';
     this.session = null;
     this.isConnected = false;
     this.pollInterval = null;
@@ -147,6 +147,44 @@ class ControlIDClient extends EventEmitter {
     this.lastUserSignature = null;
     this._userSyncChain = Promise.resolve();
     this._createdZkBySocioId = new Map();
+    this._defaultAccessRuleId = 1;
+  }
+
+  // ─── Garantizar grupo 1 y regla de acceso 24/7 directa para un usuario específico ───
+  async _asegurarPermisosUsuario(userId) {
+    const idNum = parseInt(userId, 10);
+    if (!idNum || isNaN(idNum)) return;
+    const ruleId = this._defaultAccessRuleId || 1;
+    try {
+      const [ugRes, uarRes] = await Promise.all([
+        this._request(`/load_objects.fcgi?session=${this.session}`, 'POST', {
+          object: 'user_groups',
+          where: { user_groups: { user_id: idNum } }
+        }).catch(() => null),
+        this._request(`/load_objects.fcgi?session=${this.session}`, 'POST', {
+          object: 'user_access_rules',
+          where: { user_access_rules: { user_id: idNum } }
+        }).catch(() => null)
+      ]);
+
+      const grupos = ugRes?.data?.user_groups || [];
+      if (!grupos.some(g => Number(g.group_id) === 1)) {
+        await this._request(`/create_objects.fcgi?session=${this.session}`, 'POST', {
+          object: 'user_groups',
+          values: [{ user_id: idNum, group_id: 1 }]
+        }).catch(() => null);
+      }
+
+      const reglas = uarRes?.data?.user_access_rules || [];
+      if (!reglas.some(r => Number(r.access_rule_id) === Number(ruleId))) {
+        await this._request(`/create_objects.fcgi?session=${this.session}`, 'POST', {
+          object: 'user_access_rules',
+          values: [{ user_id: idNum, access_rule_id: ruleId }]
+        }).catch(() => null);
+      }
+    } catch (e) {
+      console.warn(`[Control iD] Aviso asegurando permisos para usuario #${idNum}:`, e.message);
+    }
   }
 
   // ─── Petición HTTP auxiliar (con auto-renovación ante Invalid session) ───
@@ -601,6 +639,11 @@ class ControlIDClient extends EventEmitter {
           where: { users: { id: userIdEnTotem } }
         });
 
+        // Garantizar grupo 1 y regla de acceso 24/7 directa cuando el usuario queda habilitado (vital para Pase Diario / reactivaciones con rostro)
+        if (endTime !== 1) {
+          await this._asegurarPermisosUsuario(userIdEnTotem);
+        }
+
         const updatedUsers = users.map(u => Number(u.id) === Number(userIdEnTotem) ? { ...u, ...valuesUpdate } : u);
         this.lastKnownUserCount = updatedUsers.length;
         this.lastUserSignature = this._buildUsersSignature(updatedUsers);
@@ -628,11 +671,8 @@ class ControlIDClient extends EventEmitter {
         const newId = crearRes.data?.ids?.[0];
         if (newId) {
           this._createdZkBySocioId.set(socio.id, newId);
-          // Asignar al grupo 1 para que tenga horario 24/7 sujeto a end_time
-          await this._request(`/create_objects.fcgi?session=${this.session}`, 'POST', {
-            object: 'user_groups',
-            values: [{ user_id: newId, group_id: 1 }]
-          });
+          // Asignar al grupo 1 y regla de acceso 24/7 directa (garantiza reconocimiento facial inmediato en Pase Diario y socios nuevos)
+          await this._asegurarPermisosUsuario(newId);
 
           const updatedUsers = [...users, { id: newId, name: nombreCompleto, registration, begin_time: beginTime, end_time: endTime }];
           this.lastKnownUserCount = updatedUsers.length;
@@ -682,7 +722,7 @@ class ControlIDClient extends EventEmitter {
       const byId = new Map();
       const byReg = new Map();
       const matchedTotemIds = new Set();
-      const idsProtegidos = new Set(Array.isArray(opts.idsTotemProtegidos) ? opts.idsTotemProtegidos.map(Number) : [2, 3, 24, 35, 81, 82, 172]);
+      const idsProtegidos = new Set(Array.isArray(opts.idsTotemProtegidos) ? opts.idsTotemProtegidos.map(Number) : []);
       const normRut = (r) => String(r || '').replace(/[.\-\s]/g, '').toUpperCase();
 
       for (const u of users) {
@@ -723,20 +763,19 @@ class ControlIDClient extends EventEmitter {
             },
             where: { users: { id: target.id } }
           }).catch(() => null);
+          if (desiredEnd !== 1 && currentEnd === 1) {
+            await this._asegurarPermisosUsuario(target.id);
+          }
           actualizados++;
         }
       }
 
-      // Bloquear en el molinete (end_time = 1) cualquier ID creado directo en pantalla que no exista en la Web (protegiendo Staff / Lefimil)
+      // Bloquear en el molinete (end_time = 1) cualquier ID creado directo en pantalla que no exista en la Web (protegiendo IDs explícitamente exentos por backend)
       if (opts.bloquearNoRegistradosWeb !== false) {
         for (const u of users) {
           const idNum = Number(u.id);
           if (matchedTotemIds.has(idNum)) continue;
-          const regClean = normRut(u.registration);
-          const esProtegido =
-            idsProtegidos.has(idNum) ||
-            /lefimil/i.test(u.name || '') ||
-            ['65273713', '211067349', '211067357', '191444388'].includes(regClean);
+          const esProtegido = idsProtegidos.has(idNum);
           if (esProtegido) continue;
 
           if (Number(u.end_time) !== 1 || Number(u.begin_time || 0) !== 0) {
@@ -920,6 +959,7 @@ class ControlIDClient extends EventEmitter {
       } else {
         accessRuleId = accessRules[0].id;
       }
+      this._defaultAccessRuleId = accessRuleId;
 
       // Vincular regla de acceso con time zone
       try {

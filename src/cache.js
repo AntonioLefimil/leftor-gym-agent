@@ -30,7 +30,9 @@ class CacheManager {
 
   guardar() {
     try {
-      fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2), 'utf-8');
+      const tmpPath = `${this.filePath}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(this.data, null, 2), { encoding: 'utf-8', mode: 0o600 });
+      fs.renameSync(tmpPath, this.filePath);
     } catch (err) {
       console.error('[Cache] Error guardando caché local:', err.message);
     }
@@ -98,7 +100,7 @@ class CacheManager {
   encolarEventoOffline(evento) {
     this.data.eventosPendientes.push({
       ...evento,
-      timestamp: new Date().toISOString(),
+      timestamp: evento.timestamp || new Date().toISOString(),
       esOffline: true
     });
     this.guardar();

@@ -17,15 +17,43 @@ if (!fs.existsSync(logsDir)) {
 }
 
 const logFilePath = path.join(logsDir, 'agent.log');
-const logStream = fs.createWriteStream(logFilePath, { flags: 'a' });
+const MAX_LOG_BYTES = 5 * 1024 * 1024; // 5 MB rotación simple
+let logStream = fs.createWriteStream(logFilePath, { flags: 'a', mode: 0o600 });
+
+function redactPii(text) {
+  return String(text)
+    .replace(/\b\d{1,2}\.?\d{3}\.?\d{3}-[\dkK]\b/g, '[RUT-REDACTED]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[EMAIL-REDACTED]');
+}
+
+function rotateLogIfNeeded() {
+  try {
+    if (fs.existsSync(logFilePath) && fs.statSync(logFilePath).size >= MAX_LOG_BYTES) {
+      logStream.end();
+      const backupPath = `${logFilePath}.1`;
+      fs.renameSync(logFilePath, backupPath);
+      logStream = fs.createWriteStream(logFilePath, { flags: 'a', mode: 0o600 });
+    }
+  } catch (_) {}
+}
 
 function appendLog(level, args) {
   const ts = new Date().toISOString().replace('T', ' ').substring(0, 19);
-  const text = args
-    .map((arg) => (typeof arg === 'object' ? JSON.stringify(arg) : String(arg)))
-    .join(' ');
   try {
-    logStream.write(`[${ts}] [${level}] ${text}\n`);
+    rotateLogIfNeeded();
+    const text = args
+      .map((arg) => {
+        if (typeof arg === 'object' && arg !== null) {
+          try {
+            return JSON.stringify(arg);
+          } catch (_) {
+            return '[Unserializable Object]';
+          }
+        }
+        return String(arg);
+      })
+      .join(' ');
+    logStream.write(`[${ts}] [${level}] ${redactPii(text)}\n`);
   } catch (_) {}
 }
 
@@ -110,11 +138,19 @@ const gateway = new GatewayClient(config.servidor || {});
 gateway.on('connected', async () => {
   console.log('[Main] ✅ Conectado a la nube. Iniciando sincronización...');
 
-  // 1. Sincronizar registros offline pendientes
+  // 1. Sincronizar registros offline pendientes (solo limpiar si el servidor confirma ACK sin errores)
   const pendientes = cache.obtenerPendientes();
   if (pendientes.length > 0) {
-    gateway.sincronizarOffline(pendientes);
-    cache.limpiarPendientes();
+    try {
+      const ackPendientes = await gateway.sincronizarOffline(pendientes);
+      if (ackPendientes && (!ackPendientes.errores || ackPendientes.errores === 0)) {
+        cache.limpiarPendientes();
+      } else {
+        console.warn('[Main] ⚠️ Sincronización de cola offline sin ACK válido; se conservan pendientes para reintento.');
+      }
+    } catch (e) {
+      console.warn('[Main] ⚠️ Error sincronizando pendientes offline; se conservan en caché:', e.message);
+    }
   }
 
   // 2. Extraer y enviar los socios del tótem hacia la base de datos central
@@ -139,14 +175,18 @@ gateway.on('connected', async () => {
       if (historial && historial.length > 0) {
         console.log(`[Main] 📤 Enviando ${historial.length} eventos históricos del tótem a la base de datos central...`);
         const res = await gateway.sincronizarOffline(historial);
-        const maxId = Math.max(...historial.map(h => h.logId || 0));
-        cache.setSyncState({
-          historicoCompletado: true,
-          historicoConfirmadoPorServidor: true,
-          ultimoLogId: maxId,
-          totalHistorico: historial.length
-        });
-        console.log(`[Main] ✅ Sincronización histórica completada y fijada en ID #${maxId}`);
+        if (res && (!res.errores || res.errores === 0)) {
+          const maxId = Math.max(...historial.map(h => h.logId || 0));
+          cache.setSyncState({
+            historicoCompletado: true,
+            historicoConfirmadoPorServidor: true,
+            ultimoLogId: maxId,
+            totalHistorico: historial.length
+          });
+          console.log(`[Main] ✅ Sincronización histórica completada y fijada en ID #${maxId}`);
+        } else {
+          console.warn('[Main] ⚠️ Sincronización histórica sin ACK confirmado; se reintentará en la próxima conexión.');
+        }
       } else {
         cache.setSyncState({ historicoCompletado: true, historicoConfirmadoPorServidor: true, ultimoLogId: 0 });
       }
@@ -159,8 +199,12 @@ gateway.on('connected', async () => {
       const delta = await hardwareClient.obtenerHistorialDelta(syncState.ultimoLogId || 0);
       if (delta && delta.length > 0) {
         const res = await gateway.sincronizarOffline(delta);
-        const maxId = Math.max(...delta.map(h => h.logId || syncState.ultimoLogId));
-        cache.setSyncState({ ultimoLogId: maxId });
+        if (res && (!res.errores || res.errores === 0)) {
+          const maxId = Math.max(...delta.map(h => h.logId || syncState.ultimoLogId));
+          cache.setSyncState({ ultimoLogId: maxId });
+        } else {
+          console.warn('[Main] ⚠️ Delta sin ACK confirmado; se mantiene ultimoLogId para reintento.');
+        }
       }
     } catch (e) {
       console.warn('[Main] Aviso en sincronización incremental:', e.message);
@@ -300,11 +344,13 @@ hardwareClient.on('verify', async (userId, timestamp, horaTotem, totemEvent) => 
     });
   }
 
-  // 3. Ejecutar acción física en el molinete
+  // 3. Ejecutar acción física en el molinete (evitar doble pulso de relé si Control iD ya autorizó localmente con event === 7)
   const nombreDisplay = (socioInfo && socioInfo.nombre) ? socioInfo.nombre : userId;
   if (accesoPermitido) {
     console.log(`[Main] ✅ ACCESO AUTORIZADO — ${nombreDisplay}`);
-    hardwareClient.abrirMolinete();
+    if (totemEvent !== 7) {
+      hardwareClient.abrirMolinete();
+    }
   } else {
     console.log(`[Main] ❌ ACCESO DENEGADO — ${nombreDisplay}`);
     hardwareClient.denegarAcceso();
@@ -330,9 +376,11 @@ setInterval(async () => {
       try {
         const delta = await hardwareClient.obtenerHistorialDelta(syncState.ultimoLogId || 0);
         if (delta && delta.length > 0) {
-          gateway.sincronizarOffline(delta);
-          const maxId = Math.max(...delta.map(h => h.logId || syncState.ultimoLogId));
-          cache.setSyncState({ ultimoLogId: maxId });
+          const res = await gateway.sincronizarOffline(delta);
+          if (res && (!res.errores || res.errores === 0)) {
+            const maxId = Math.max(...delta.map(h => h.logId || syncState.ultimoLogId));
+            cache.setSyncState({ ultimoLogId: maxId });
+          }
         }
       } catch (_) {}
     }

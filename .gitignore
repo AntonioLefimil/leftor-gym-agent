@@ -1,6 +1,8 @@
 node_modules/
 data/
 logs/
+config.json
+.env
 *.zip
 *.log
 nssm.exe
