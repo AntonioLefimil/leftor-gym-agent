@@ -204,8 +204,11 @@ var require_client2 = __commonJS({
         super();
         this.ip = process.env.CONTROLID_IP || config2.ip || "192.168.0.100";
         this.port = Number(process.env.CONTROLID_PORT || config2.puerto || 80);
-        this.user = process.env.CONTROLID_USER || config2.login || config2.user || "admin";
-        this.password = process.env.CONTROLID_PASSWORD || config2.password || "admin";
+        this.user = process.env.CONTROLID_USER || config2.login || config2.user || "";
+        this.password = process.env.CONTROLID_PASSWORD || config2.password || "";
+        if (!this.user || !this.password) {
+          console.warn("[ControlID] \u26A0\uFE0F Credenciales del t\xF3tem no configuradas (molinete.user / molinete.password o CONTROLID_USER / CONTROLID_PASSWORD).");
+        }
         this.session = null;
         this.isConnected = false;
         this.pollInterval = null;
@@ -9916,8 +9919,11 @@ var require_package = __commonJS({
       scripts: {
         start: "node src/index.js",
         dev: "node src/index.js",
-        test: "node --test",
+        test: "node --test test/*.test.js",
         build: "esbuild src/index.js --bundle --platform=node --target=node12 --outfile=dist/bundle.js"
+      },
+      engines: {
+        node: ">=18"
       },
       bin: "dist/bundle.js",
       dependencies: {

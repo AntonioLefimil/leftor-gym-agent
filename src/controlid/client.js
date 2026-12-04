@@ -136,8 +136,11 @@ class ControlIDClient extends EventEmitter {
     super();
     this.ip = process.env.CONTROLID_IP || config.ip || '192.168.0.100';
     this.port = Number(process.env.CONTROLID_PORT || config.puerto || 80);
-    this.user = process.env.CONTROLID_USER || config.login || config.user || 'admin';
-    this.password = process.env.CONTROLID_PASSWORD || config.password || 'admin';
+    this.user = process.env.CONTROLID_USER || config.login || config.user || '';
+    this.password = process.env.CONTROLID_PASSWORD || config.password || '';
+    if (!this.user || !this.password) {
+      console.warn('[ControlID] ⚠️ Credenciales del tótem no configuradas (molinete.user / molinete.password o CONTROLID_USER / CONTROLID_PASSWORD).');
+    }
     this.session = null;
     this.isConnected = false;
     this.pollInterval = null;

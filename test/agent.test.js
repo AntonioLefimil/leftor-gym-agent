@@ -6,6 +6,7 @@ const path = require('node:path');
 
 const CacheManager = require('../src/cache');
 const GatewayClient = require('../src/gateway');
+const ControlIDClient = require('../src/controlid/client');
 
 test('CacheManager: escritura atómica, preservación de timestamp y validación offline', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leftor-cache-test-'));
@@ -59,5 +60,20 @@ test('GatewayClient: no usa clave dev hardcodeada por defecto y lee versión de 
     assert.match(gw.agentVersion, /^2\.1\.0/);
   } finally {
     if (prevKey !== undefined) process.env.AGENT_API_KEY = prevKey;
+  }
+});
+
+test('ControlIDClient: no usa credenciales admin por defecto (fail-closed)', () => {
+  const prevUser = process.env.CONTROLID_USER;
+  const prevPass = process.env.CONTROLID_PASSWORD;
+  delete process.env.CONTROLID_USER;
+  delete process.env.CONTROLID_PASSWORD;
+  try {
+    const client = new ControlIDClient({ ip: '192.168.0.100', puerto: 80 });
+    assert.equal(client.user, '');
+    assert.equal(client.password, '');
+  } finally {
+    if (prevUser !== undefined) process.env.CONTROLID_USER = prevUser;
+    if (prevPass !== undefined) process.env.CONTROLID_PASSWORD = prevPass;
   }
 });

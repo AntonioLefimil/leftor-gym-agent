@@ -6,8 +6,11 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node src/index.js",
-    "test": "node --test",
+    "test": "node --test test/*.test.js",
     "build": "esbuild src/index.js --bundle --platform=node --target=node12 --outfile=dist/bundle.js"
+  },
+  "engines": {
+    "node": ">=18"
   },
   "bin": "dist/bundle.js",
   "dependencies": {
